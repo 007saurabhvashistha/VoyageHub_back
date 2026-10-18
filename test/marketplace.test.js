@@ -70,7 +70,7 @@ function createMemoryStorage() {
   };
 }
 
-async function startMarketplaceApp(context, { crmItineraryCreate } = {}) {
+async function startMarketplaceApp(context, { crmItineraryCreate, marketplaceReadRateLimit } = {}) {
   const database = new PGlite();
   await database.waitReady;
   const pool = new EmbeddedPostgresPool(database);
@@ -84,7 +84,7 @@ async function startMarketplaceApp(context, { crmItineraryCreate } = {}) {
       return [{ date: '2026-10-05', base: query.get('base'), quote: query.get('quotes'), rate: query.get('base') === 'USD' ? 83 : 90 }];
     },
   });
-  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate }).listen(0, '127.0.0.1');
+  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   testPools.set(baseUrl, pool);
@@ -141,6 +141,23 @@ async function register(baseUrl, { name, organization, email, role, countryCode,
   };
 }
 
+test('marketplace GET requests are rate-limited without blocking writes', async (context) => {
+  const { baseUrl } = await startMarketplaceApp(context, { marketplaceReadRateLimit: { windowMs: 60000, limit: 2 } });
+  const agency = await register(baseUrl, { name: 'Read Limit Agent', organization: 'Read Limit Agency', email: 'read-limit-agency@example.test', role: 'agency', countryCode: 'IN' });
+
+  assert.equal((await api(baseUrl, '/v1/marketplace/requests', agency)).response.status, 200);
+  const lastAllowedRead = await api(baseUrl, '/v1/marketplace/requests', agency);
+  assert.equal(lastAllowedRead.response.status, 200);
+  assert.ok(lastAllowedRead.response.headers.has('ratelimit'));
+
+  const limitedRead = await api(baseUrl, '/v1/marketplace/requests', agency);
+  assert.equal(limitedRead.response.status, 429);
+  assert.equal(limitedRead.body.error.code, 'RATE_LIMITED');
+
+  const write = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  assert.equal(write.response.status, 201);
+});
+
 async function promoteTestAdmin(pool, account) {
   await pool.query('UPDATE users SET is_platform_admin = TRUE WHERE id = $1', [account.session.user.id]);
   const enrollment = createTotpEnrollment(account.session.user.email, testMfaEncryptionKey);
@@ -190,6 +207,35 @@ function requestInput() {
 function hotelRequestInput() {
   return { ...requestInput(), requirement_type: 'hotel_only', services: ['hotel'] };
 }
+
+test('agency request templates are reusable and scoped to their owner organization', async (context) => {
+  const { baseUrl } = await startMarketplaceApp(context);
+  const owner = await register(baseUrl, { name: 'Template Owner', organization: 'Template Agency', email: 'template-owner@example.test', role: 'agency', countryCode: 'IN' });
+  const otherAgency = await register(baseUrl, { name: 'Other Agent', organization: 'Other Agency', email: 'template-other@example.test', role: 'agency', countryCode: 'IN' });
+  const draft = await api(baseUrl, '/v1/marketplace/requests', owner, { method: 'POST', body: requestInput() });
+  assert.equal(draft.response.status, 201);
+
+  const saved = await api(baseUrl, '/v1/marketplace/request-templates', owner, {
+    method: 'POST',
+    body: { name: 'Kyoto Family Trip', source_request_id: draft.body.request.id },
+  });
+  assert.equal(saved.response.status, 201);
+  assert.deepEqual(saved.body.template.payload.destinations, [{ name: 'Kyoto', nights: null }]);
+  assert.equal(saved.body.template.payload.travel_start_date, null);
+  assert.equal(saved.body.template.payload.travel_end_date, null);
+  assert.equal(saved.body.template.payload.budget_min_minor, 100000);
+
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', owner)).body.templates.length, 1);
+  assert.deepEqual((await api(baseUrl, '/v1/marketplace/request-templates', otherAgency)).body.templates, []);
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', otherAgency, {
+    method: 'POST',
+    body: { name: 'Stolen template', source_request_id: draft.body.request.id },
+  })).response.status, 404);
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', owner, {
+    method: 'POST',
+    body: { name: 'kyoto family trip', source_request_id: draft.body.request.id },
+  })).body.error.code, 'REQUEST_TEMPLATE_NAME_EXISTS');
+});
 
 test('agency publishes an allowlisted request, only matched verified DMC sees it, and award stays tenant-scoped', async (context) => {
   const { pool, baseUrl } = await startMarketplaceApp(context);
@@ -1789,9 +1835,10 @@ test('booking confirmation releases sealed guest details only to the winning sel
   const agency = await register(baseUrl, { name: 'Booking Agent', organization: 'Booking Agency', email: 'booking-agency@example.test', role: 'agency', countryCode: 'IN' });
   const hotel = await register(baseUrl, { name: 'Booking Hotel', organization: 'Kyoto Booking Inn', email: 'booking-hotel@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'Kyoto' });
   const dmc = await register(baseUrl, { name: 'Losing Seller', organization: 'Losing Hotel', email: 'booking-dmc@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'Kyoto' });
+  const destinationManager = await register(baseUrl, { name: 'Destination Manager', organization: 'Kyoto Destination Co', email: 'booking-real-dmc@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
   assert.deepEqual((await api(baseUrl, '/v1/notifications/preferences', agency)).body.preferences, { inAppEnabled: true, emailEnabled: true, emailFrequency: 'instant', updatedAt: null });
   assert.equal((await api(baseUrl, '/v1/notifications/preferences', agency, { method: 'PUT', body: { in_app_enabled: true, email_enabled: true, email_frequency: 'daily' } })).body.preferences.emailFrequency, 'daily');
-  for (const seller of [hotel, dmc]) {
+  for (const seller of [hotel, dmc, destinationManager]) {
     await api(baseUrl, `/v1/admin/seller-profiles/${seller.session.organization.id}/decision`, admin, { method: 'POST', body: { decision: 'approved', reason: 'Business details reviewed.' } });
   }
   const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: hotelRequestInput() });
@@ -1830,6 +1877,36 @@ test('booking confirmation releases sealed guest details only to the winning sel
   assert.equal((await confirm(agency, details)).body.error.code, 'BOOKING_ALREADY_CONFIRMED');
   const stored = await pool.query('SELECT ciphertext FROM booking_guest_details WHERE award_id = $1', [awardId]);
   assert.equal(stored.rows[0].ciphertext.includes('Asha'), false);
+  const privateMessageId = randomUUID();
+  await pool.query(
+    `INSERT INTO request_messages
+       (id, request_id, sender_organization_id, recipient_organization_id, sender_user_id, body)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [privateMessageId, requestId, agency.session.organization.id, hotel.session.organization.id, agency.session.user.id, 'Please confirm the twin room arrangement.'],
+  );
+  const supportViewPath = `/v1/admin/organizations/${agency.session.organization.id}/support-view`;
+  assert.equal((await api(baseUrl, supportViewPath, agency, { method: 'POST', body: { reason: 'Support follow-up' } })).response.status, 403);
+  assert.equal((await api(baseUrl, supportViewPath, admin, { method: 'POST', body: { reason: 'short' } })).response.status, 400);
+  const supportView = await api(baseUrl, supportViewPath, admin, { method: 'POST', body: { reason: 'Investigating booking support request #4821.' } });
+  assert.equal(supportView.response.status, 200);
+  assert.equal(supportView.response.headers.get('cache-control'), 'no-store');
+  assert.equal(supportView.body.readOnly, true);
+  assert.equal(supportView.body.bookings.length, 1);
+  assert.equal(supportView.body.bookings[0].guestDetailsState, 'available');
+  assert.deepEqual(supportView.body.bookings[0].guestDetails.guests.map((guest) => guest.fullName), ['Asha Rao', 'Vikram Rao']);
+  assert.equal(supportView.body.messages[0].body, 'Please confirm the twin room arrangement.');
+  assert.equal(Object.hasOwn(supportView.body.bookings[0], 'guest_ciphertext'), false);
+  assert.equal(Object.hasOwn(supportView.body.members[0], 'email'), false);
+  assert.equal(Object.hasOwn(supportView.body.members[0], 'password_hash'), false);
+  assert.equal(Object.hasOwn(supportView.body, 'verificationDocuments'), false);
+  const supportAudit = await api(baseUrl, `/v1/admin/audit-events?source=support_view&organizationId=${agency.session.organization.id}`, admin);
+  assert.equal(supportAudit.body.pagination.total, 1);
+  assert.equal(supportAudit.body.events[0].action, 'support_view.accessed');
+  assert.equal(supportAudit.body.events[0].details.reason, 'Investigating booking support request #4821.');
+  assert.equal(supportAudit.body.events[0].details.resultCounts.bookings, 1);
+  assert.deepEqual(supportAudit.body.events[0].details.recordIds.bookings, [awardId]);
+  assert.deepEqual(supportAudit.body.events[0].details.recordIds.privateMessages, [privateMessageId]);
+  await assert.rejects(pool.query('UPDATE admin_support_view_accesses SET reason = $2 WHERE id = $1', [supportAudit.body.events[0].id, 'Changed audit history reason.']));
   assert.equal((await api(baseUrl, `/v1/marketplace/awards/${awardId}`, agency)).body.award.guestDetailsReleased, true);
   assert.ok((await api(baseUrl, '/v1/notifications', hotel)).body.notifications.some((item) => item.type === 'booking_confirmed'));
 
@@ -1854,6 +1931,11 @@ test('booking confirmation releases sealed guest details only to the winning sel
   assert.equal((await api(baseUrl, `${trustPath}/reviews`, hotel, { method: 'POST', body: { rating: 4 } })).response.status, 201);
   assert.deepEqual((await api(baseUrl, `/v1/trust/organizations/${agency.session.organization.id}/ratings`, hotel)).body.ratings, { count: 1, average: 4 });
   assert.equal((await api(baseUrl, trustPath, dmc)).response.status, 404);
+  const nextRequest = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  await api(baseUrl, `/v1/marketplace/requests/${nextRequest.body.request.id}/publish`, agency, { method: 'POST', body: {} });
+  const dmcInbox = await api(baseUrl, '/v1/marketplace/requests', destinationManager);
+  const ratedRequest = dmcInbox.body.requests.find((request) => request.id === nextRequest.body.request.id);
+  assert.deepEqual(ratedRequest.agencyRating, { count: 1, average: 4 });
 
   const openedDispute = await api(baseUrl, `${trustPath}/disputes`, agency, { method: 'POST', body: { category: 'service', summary: 'The agreed transfer was not provided.', evidence: 'The driver did not arrive at the confirmed pickup time.' } });
   assert.equal(openedDispute.response.status, 201);

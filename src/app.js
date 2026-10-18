@@ -17,7 +17,7 @@ import { createTrustRouter } from './routes/trust.routes.js';
 import { createApiTokenRouter, createPublicApiRouter } from './routes/publicApi.routes.js';
 import { createReportsRouter } from './routes/reports.routes.js';
 
-export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined } = {}) {
+export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined } = {}) {
   const app = express();
 
   app.disable('x-powered-by');
@@ -47,8 +47,8 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   });
 
   app.use('/v1/auth', createAuthRouter({ pool, secureCookies, cookieName, emailDelivery, tokenEncryptionKey, mfaEncryptionKey, emailVerificationRequired }));
-  app.use('/v1/marketplace', createMarketplaceRouter({ pool, storage, comparisonRateFetch, crmItineraryCreate }));
-  app.use('/v1/admin', createAdminRouter({ pool, storage }));
+  app.use('/v1/marketplace', createMarketplaceRouter({ pool, storage, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit }));
+  app.use('/v1/admin', createAdminRouter({ pool, storage, guestDataEncryptionKey }));
   app.use('/v1/notifications', createNotificationRouter({ pool }));
   app.use('/v1/organization', createOrganizationRouter({ pool }));
   app.use('/v1/reference-data', createReferenceDataRouter({ pool, cookieName }));

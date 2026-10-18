@@ -16,12 +16,16 @@ import { registerDisputeAdminRoutes } from './trust.routes.js';
 import { getMarketplaceDashboard, parseAnalyticsRange } from '../services/marketplaceAnalytics.js';
 import { config } from '../config/index.js';
 import { z } from 'zod';
+import { openGuestDetails } from '../services/bookingGuestDetails.js';
 
 function fail(response, status, code, message) {
   return response.status(status).json({ error: { code, message } });
 }
 
-const adminAuditSources = ['organization', 'seller_profile', 'seller_verification', 'agency_verification', 'platform_setting', 'request_trip', 'request_deadline'];
+const adminAuditSources = ['organization', 'seller_profile', 'seller_verification', 'agency_verification', 'platform_setting', 'request_trip', 'request_deadline', 'support_view'];
+const supportViewReasonSchema = z.object({
+  reason: z.string().trim().min(10).max(500),
+});
 const auditSearchSchema = z.object({
   q: z.string().trim().max(120).default(''),
   organizationId: z.uuid().optional(),
@@ -33,7 +37,7 @@ const auditSearchSchema = z.object({
   limit: z.coerce.number().int().positive().max(config.adminAudit.maxPageSize).default(config.adminAudit.maxPageSize),
 });
 
-export function createAdminRouter({ pool, storage = null }) {
+export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey = null }) {
   const router = Router();
   router.use((request, response, next) => loadSession(pool, request, response, next));
   router.use((request, response, next) => request.auth.is_platform_admin
@@ -115,6 +119,15 @@ export function createAdminRouter({ pool, storage = null }) {
       FROM request_deadline_changes change JOIN marketplace_requests request ON request.id = change.request_id
       JOIN organizations organization ON organization.id = request.agency_organization_id
       LEFT JOIN users actor ON actor.id = change.changed_by_user_id
+      UNION ALL
+      SELECT access.id::text, 'support_view', access.organization_id, organization.name,
+             access.admin_user_id, actor.full_name, 'support_view.accessed', NULL::uuid, NULL::text,
+             jsonb_build_object('reason', access.reason, 'sections', access.sections,
+               'resultCounts', access.result_counts, 'recordIds', access.record_ids),
+             access.created_at
+      FROM admin_support_view_accesses access
+      JOIN organizations organization ON organization.id = access.organization_id
+      LEFT JOIN users actor ON actor.id = access.admin_user_id
     )
     SELECT * FROM audit_rows
     WHERE ($1::text IS NULL OR CONCAT_WS(' ', source, action, organization_name, actor_name, target_name, details::text) ILIKE $1)
@@ -143,6 +156,160 @@ export function createAdminRouter({ pool, storage = null }) {
       });
     } catch (error) {
       return next(error);
+    }
+  });
+
+  router.post('/organizations/:organizationId/support-view', requireCsrf, async (request, response, next) => {
+    const organizationId = z.uuid().safeParse(request.params.organizationId);
+    const parsed = supportViewReasonSchema.safeParse(request.body);
+    if (!organizationId.success || !parsed.success) {
+      return fail(response, 400, 'VALIDATION_ERROR', 'Choose an organization and provide a reason between 10 and 500 characters.');
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const organization = await client.query(
+        `SELECT id, name, business_type, country_code, created_at
+         FROM organizations WHERE id = $1`,
+        [organizationId.data],
+      );
+      if (!organization.rowCount) {
+        await client.query('ROLLBACK');
+        return fail(response, 404, 'ORGANIZATION_NOT_FOUND', 'This organization could not be found.');
+      }
+
+      const [members, requests, offers, bookings, messages] = await Promise.all([
+        client.query(
+          `SELECT member.access_role, member.created_at, account.full_name
+           FROM organization_memberships member
+           JOIN users account ON account.id = member.user_id
+           WHERE member.organization_id = $1
+           ORDER BY member.created_at DESC, member.id
+           LIMIT 100`,
+          [organizationId.data],
+        ),
+        client.query(
+          `SELECT id, request_code, destination, destination_country, status, created_at
+           FROM marketplace_requests WHERE agency_organization_id = $1
+           ORDER BY created_at DESC, id DESC LIMIT 50`,
+          [organizationId.data],
+        ),
+        client.query(
+          `SELECT offer.id, request.request_code, request.destination, offer.status,
+                  offer.total_minor, offer.currency, offer.created_at
+           FROM offers offer
+           JOIN marketplace_requests request ON request.id = offer.request_id
+           WHERE offer.seller_organization_id = $1
+           ORDER BY offer.created_at DESC, offer.id DESC LIMIT 50`,
+          [organizationId.data],
+        ),
+        client.query(
+          `SELECT award.id, award.status, award.created_at,
+                  request.request_code, request.destination, request.travel_start_date::text,
+                  request.travel_end_date::text, request.travel_month,
+                  agency.name AS agency_name, seller.name AS seller_name,
+                  guest.ciphertext AS guest_ciphertext, guest.purged_at, guest.revoked_at
+           FROM awards award
+           JOIN marketplace_requests request ON request.id = award.request_id
+           JOIN organizations agency ON agency.id = award.agency_organization_id
+           JOIN organizations seller ON seller.id = award.seller_organization_id
+           LEFT JOIN booking_guest_details guest ON guest.award_id = award.id
+           WHERE award.agency_organization_id = $1 OR award.seller_organization_id = $1
+           ORDER BY award.created_at DESC, award.id DESC LIMIT 50`,
+          [organizationId.data],
+        ),
+        client.query(
+          `SELECT message.id, message.request_id, request.request_code,
+                  message.sender_organization_id, sender_org.name AS sender_organization_name,
+                  sender.full_name AS sender_name, message.body, message.created_at
+           FROM request_messages message
+           JOIN marketplace_requests request ON request.id = message.request_id
+           JOIN organizations sender_org ON sender_org.id = message.sender_organization_id
+           JOIN users sender ON sender.id = message.sender_user_id
+           WHERE message.sender_organization_id = $1 OR message.recipient_organization_id = $1
+           ORDER BY message.created_at DESC, message.id DESC LIMIT 100`,
+          [organizationId.data],
+        ),
+      ]);
+
+      const bookingRows = bookings.rows.map((booking) => {
+        let guestDetails = null;
+        let guestDetailsState = 'not_provided';
+        if (booking.purged_at) guestDetailsState = 'purged';
+        else if (booking.revoked_at) guestDetailsState = 'revoked';
+        else if (booking.guest_ciphertext && !guestDataEncryptionKey) guestDetailsState = 'encryption_unavailable';
+        else if (booking.guest_ciphertext) {
+          guestDetails = openGuestDetails(booking.id, booking.guest_ciphertext, guestDataEncryptionKey);
+          guestDetailsState = 'available';
+        }
+        return {
+          id: booking.id,
+          status: booking.status,
+          requestCode: booking.request_code,
+          destination: booking.destination,
+          travelStartDate: booking.travel_start_date,
+          travelEndDate: booking.travel_end_date,
+          travelMonth: booking.travel_month,
+          agencyName: booking.agency_name,
+          sellerName: booking.seller_name,
+          createdAt: booking.created_at,
+          guestDetailsState,
+          guestDetails,
+        };
+      });
+
+      const resultCounts = {
+        members: members.rowCount,
+        requests: requests.rowCount,
+        offers: offers.rowCount,
+        bookings: bookingRows.length,
+        privateMessages: messages.rowCount,
+      };
+      const recordIds = {
+        bookings: bookingRows.map((booking) => booking.id),
+        privateMessages: messages.rows.map((message) => message.id),
+      };
+      await client.query(
+        `INSERT INTO admin_support_view_accesses
+           (id, organization_id, admin_user_id, reason, sections, result_counts, record_ids)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          randomUUID(),
+          organizationId.data,
+          request.auth.user_id,
+          parsed.data.reason,
+          ['organization', 'members', 'marketplace_activity', 'bookings', 'booking_guest_details', 'private_messages'],
+          resultCounts,
+          recordIds,
+        ],
+      );
+      await client.query('COMMIT');
+      response.set('Cache-Control', 'no-store');
+      return response.json({
+        organization: organization.rows[0],
+        members: members.rows.map((member) => ({ name: member.full_name, role: member.access_role, joinedAt: member.created_at })),
+        requests: requests.rows,
+        offers: offers.rows,
+        bookings: bookingRows,
+        messages: messages.rows.map((message) => ({
+          id: message.id,
+          requestId: message.request_id,
+          requestCode: message.request_code,
+          senderOrganizationId: message.sender_organization_id,
+          senderOrganizationName: message.sender_organization_name,
+          senderName: message.sender_name,
+          body: message.body,
+          createdAt: message.created_at,
+        })),
+        resultCounts,
+        readOnly: true,
+      });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      return next(error);
+    } finally {
+      client.release();
     }
   });
 
