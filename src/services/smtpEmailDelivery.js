@@ -46,6 +46,7 @@ export function createSmtpEmailDelivery({
     host,
     port,
     secure: secureValue === undefined ? port === 465 : secureValue === 'true',
+    ...(process.env.NODE_ENV === 'production' ? { requireTLS: true } : {}),
     auth: { user, pass },
     connectionTimeout: 10000,
     greetingTimeout: 10000,

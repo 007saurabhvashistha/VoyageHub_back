@@ -130,6 +130,102 @@ export async function getSellerPerformance(db, organizationId, range) {
   };
 }
 
+export async function getHotelierPerformance(db, organizationId, range) {
+  const result = await db.query(
+    `WITH scoped_offers AS (
+       SELECT offer.id, offer.status, offer.outcome_reason, offer.created_at, request.published_at,
+              offer.currency, offer.rate_per_night_minor,
+              COALESCE(offer.room_count, request.room_count, 1) AS rooms,
+              request.nights
+       FROM offers offer JOIN marketplace_requests request ON request.id = offer.request_id
+       WHERE offer.seller_organization_id = $1
+         AND offer.offer_kind = 'hotel_room'
+         AND request.published_at IS NOT NULL
+         AND ($2::date IS NULL OR offer.created_at >= $2::date)
+         AND ($3::date IS NULL OR offer.created_at < $3::date + INTERVAL '1 day')
+     ), won_rates AS (
+       SELECT
+         offer.currency,
+         CASE
+           WHEN award.offer_option_id IS NOT NULL AND option.rate_per_night_minor IS NOT NULL THEN option.rate_per_night_minor
+           ELSE offer.rate_per_night_minor
+         END AS rate_per_night_minor,
+         COALESCE(offer.room_count, request.room_count, 1) AS rooms,
+         request.nights
+       FROM awards award
+       JOIN offers offer ON offer.id = award.offer_id
+       JOIN marketplace_requests request ON request.id = award.request_id
+       LEFT JOIN offer_options option ON option.id = award.offer_option_id
+       WHERE award.seller_organization_id = $1
+         AND offer.offer_kind = 'hotel_room'
+         AND award.status <> 'cancelled'
+         AND ($2::date IS NULL OR award.created_at >= $2::date)
+         AND ($3::date IS NULL OR award.created_at < $3::date + INTERVAL '1 day')
+     ), rates_by_currency AS (
+       SELECT
+         currency,
+         COUNT(*)::int AS won_count,
+         COALESCE(SUM(rooms * nights), 0)::int AS total_room_nights,
+         CASE
+           WHEN SUM(rooms * nights) > 0 THEN ROUND(SUM(rate_per_night_minor * rooms * nights)::numeric / SUM(rooms * nights))
+           ELSE ROUND(AVG(rate_per_night_minor))
+         END AS average_rate_minor
+       FROM won_rates
+       WHERE rate_per_night_minor IS NOT NULL
+       GROUP BY currency
+     ), lost_reasons AS (
+       SELECT COALESCE(NULLIF(BTRIM(outcome_reason), ''), 'No reason provided') AS reason, COUNT(*) AS offer_count
+       FROM scoped_offers WHERE status = 'rejected'
+       GROUP BY COALESCE(NULLIF(BTRIM(outcome_reason), ''), 'No reason provided')
+     ), review_summary AS (
+       SELECT AVG(rating) AS average_rating, COUNT(*) AS rating_count
+       FROM organization_reviews
+       WHERE reviewee_organization_id = $1
+         AND ($2::date IS NULL OR created_at >= $2::date)
+         AND ($3::date IS NULL OR created_at < $3::date + INTERVAL '1 day')
+     )
+     SELECT
+       COUNT(*) FILTER (WHERE status IN ('accepted', 'rejected')) AS decided_offers,
+       COUNT(*) FILTER (WHERE status = 'accepted') AS wins,
+       AVG(EXTRACT(EPOCH FROM (created_at - published_at)) / 60) AS response_time_minutes,
+       (SELECT average_rating FROM review_summary) AS average_rating,
+       (SELECT rating_count FROM review_summary) AS rating_count,
+       COALESCE((SELECT json_agg(json_build_object(
+         'currency', currency,
+         'averageRateMinor', average_rate_minor,
+         'wonCount', won_count,
+         'totalRoomNights', total_room_nights
+       ) ORDER BY won_count DESC, currency) FROM rates_by_currency), '[]'::json) AS rates_by_currency,
+       COALESCE((SELECT json_agg(json_build_object('reason', reason, 'count', offer_count) ORDER BY offer_count DESC, reason)
+                 FROM lost_reasons), '[]'::json) AS lost_reasons
+     FROM scoped_offers`,
+    [organizationId, range.from, range.to],
+  );
+  const row = result.rows[0];
+  const decidedOffers = Number(row.decided_offers);
+  const wins = Number(row.wins);
+  const ratesByCurrency = jsonArray(row.rates_by_currency).map((item) => ({
+    currency: item.currency,
+    averageRateMinor: numberOrNull(item.averageRateMinor),
+    wonCount: Number(item.wonCount),
+    totalRoomNights: Number(item.totalRoomNights),
+  }));
+  const primaryRate = ratesByCurrency.length > 0 ? ratesByCurrency[0] : null;
+
+  return {
+    decidedOffers,
+    wins,
+    winRatePercent: decidedOffers ? Number((wins / decidedOffers * 100).toFixed(2)) : null,
+    responseTimeMinutes: minutesOrNull(row.response_time_minutes),
+    averageRateWonMinor: primaryRate ? primaryRate.averageRateMinor : null,
+    averageRateWonCurrency: primaryRate ? primaryRate.currency : null,
+    averageRateWonByCurrency: ratesByCurrency,
+    averageRating: numberOrNull(row.average_rating),
+    ratingCount: Number(row.rating_count),
+    lostReasons: jsonArray(row.lost_reasons),
+  };
+}
+
 export async function getMarketplaceDashboard(db, range) {
   const result = await db.query(
     `WITH scoped_requests AS (

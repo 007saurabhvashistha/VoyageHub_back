@@ -1,5 +1,5 @@
 ﻿import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -21,8 +21,9 @@ import { config } from '../src/config/index.js';
 const migrationDirectory = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const migrations = await Promise.all((await readdir(migrationDirectory)).filter((name) => name.endsWith('.sql')).sort()
   .map((name) => readFile(`${migrationDirectory}${name}`, 'utf8')));
-const tokenKey = Buffer.alloc(32, 51);
-const mfaKey = Buffer.alloc(32, 53);
+const tokenKey = randomBytes(32);
+const mfaKey = randomBytes(32);
+const testPassword = randomUUID();
 const pools = new Map();
 
 // Synthetic hierarchy:  Country(ZZ-like via a real ISO code) > Region North > District N1 > Spot N1a, Spot N1b
@@ -69,7 +70,7 @@ async function register(baseUrl, { role, coverage = [], property = null, approve
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       full_name: `Person ${accountCounter}`, organization_name: `Org ${accountCounter}`, email, country_code: 'AQ', business_type: role,
-      coverage_destination_ids: coverage, property_destination_id: property, password: 'routing-test-password',
+      coverage_destination_ids: coverage, property_destination_id: property, password: testPassword,
     }),
   });
   assert.equal(response.status, 201, await response.clone().text());
@@ -80,7 +81,7 @@ async function register(baseUrl, { role, coverage = [], property = null, approve
     await pool.query("UPDATE seller_profiles SET verification_status = 'approved' WHERE organization_id = $1", [account.organization.id]);
     await pool.query("UPDATE hotel_properties SET verification_status = 'approved' WHERE organization_id = $1", [account.organization.id]);
   }
-  const login = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: 'routing-test-password', business_type: role }) });
+  const login = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: testPassword, business_type: role }) });
   assert.equal(login.status, 200);
   return { session: await login.json(), cookie: login.headers.get('set-cookie').split(';')[0], organizationId: account.organization.id };
 }

@@ -4,7 +4,7 @@ import { createRateLimiter } from '../utils/rateLimit.js';
 import { z } from 'zod';
 import { config } from '../config/index.js';
 import { capabilities, memberRoles } from '../config/referenceData.js';
-import { requireCapability } from '../services/permissions.js';
+import { capabilitiesFor, requireCapability } from '../services/permissions.js';
 import { recordOrganizationEvent } from '../services/organizationAudit.js';
 import { hashEmailActionToken } from '../utils/emailActionTokens.js';
 import { parseWith } from '../utils/validation.js';
@@ -37,6 +37,7 @@ export function createOrganizationRouter({ pool }) {
 
   router.get('/members', async (request, response, next) => {
     try {
+      const canManage = capabilitiesFor(request.auth.access_role).includes(capabilities.teamManage);
       const members = await pool.query(
         `SELECT u.id, u.full_name, u.email, m.access_role, m.created_at
          FROM organization_memberships m JOIN users u ON u.id = m.user_id
@@ -44,7 +45,7 @@ export function createOrganizationRouter({ pool }) {
         [request.auth.organization_id],
       );
       return response.json({
-        members: members.rows.map((row) => ({ userId: row.id, fullName: row.full_name, email: row.email, role: row.access_role, joinedAt: row.created_at, isYou: row.id === request.auth.user_id })),
+        members: members.rows.map((row) => ({ userId: row.id, fullName: row.full_name, ...(canManage || row.id === request.auth.user_id ? { email: row.email } : {}), role: row.access_role, joinedAt: row.created_at, isYou: row.id === request.auth.user_id })),
       });
     } catch (error) {
       return next(error);

@@ -21,8 +21,8 @@ const directory = resolve(config.operations.backupDirectory);
 const stem = backupFileStem(startedAt);
 const dumpPath = join(directory, `${stem}.dump`);
 const manifestPath = join(directory, `${stem}.manifest.json`);
-const client = new pg.Client({ connectionString: sourceUrl });
 const details = { database: describeDatabase(sourceUrl), file: basename(dumpPath) };
+const client = new pg.Client({ connectionString: sourceUrl });
 let status = 'failed';
 let connected = false;
 let inTransaction = false;
@@ -63,10 +63,10 @@ try {
   console.log(`Manifest: ${manifestPath}`);
   console.log(`SHA-256 ${sha256}, ${sizeBytes} bytes, ${details.tables} tables, latest migration ${details.migrations}.`);
   if (details.storage) console.log(`Uploaded to ${details.storage.provider}: ${details.storage.key}`);
-} catch (error) {
+} catch {
   if (inTransaction) await client.query('ROLLBACK').catch(() => {});
   await rm(dumpPath, { force: true });
-  details.error = error.message.slice(0, 500);
+  details.error = 'Backup failed. Check database connectivity, storage access and server configuration.';
   console.error(`Backup failed: ${details.error}`);
   process.exitCode = 1;
 } finally {

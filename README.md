@@ -7,7 +7,17 @@ Standalone backend foundation for Lead Exchange. It has no runtime dependency on
 - Node.js 20 or newer
 - No local database installation is needed for development; embedded PostgreSQL stores data under `.data/lead-exchange`.
 
+## Secret Safety
+
+Rotate any previously hardcoded secrets immediately. Removing a value from source does not remove it from Git history, clones, logs or deployed bundles. Revoke exposed provider credentials and database passwords at their issuer; encryption-key rotation also requires re-encrypting existing data before retiring the old key. Never commit real environment files or paste credentials into tickets or chat.
+
+Use deployment-platform secret environment variables in production. The tracked `.env.example` contains placeholders only; `.env` and all `.env.*` variants except `.env.example` are ignored. Keep database, email, storage and encryption credentials server-side. No Supabase, Stripe or OAuth integration is configured; if adding Supabase browser access, enable and verify RLS policies on every exposed table first, and never expose a service-role key. Stripe secret/restricted keys and OAuth client secrets must stay server-side.
+
+See the [secret safety audit](docs/runbooks/secret-safety.md) for findings, credential locations and verification limits. Restrict access to existing operational records, backup reports and historical logs; older versions stored raw failure messages that may need removal and credential rotation.
+
 ## Run
+
+Deployment hardening, verification commands and infrastructure gates are documented in the [deployment security audit](docs/runbooks/deployment-security.md). Production uses `npm start`, defaults to production mode and refuses incomplete security configuration; `npm run dev` is for explicit local development only.
 
 ```powershell
 npm install

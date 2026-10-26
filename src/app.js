@@ -16,11 +16,14 @@ import { createAlertPreferenceRouter, createHotelPropertyRouter } from './routes
 import { createTrustRouter } from './routes/trust.routes.js';
 import { createApiTokenRouter, createPublicApiRouter } from './routes/publicApi.routes.js';
 import { createReportsRouter } from './routes/reports.routes.js';
+import { config } from './config/index.js';
+import { applyHttpSecurity, logRequestFailure } from './utils/httpSecurity.js';
 
-export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined } = {}) {
+export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, logger = console } = {}) {
   const app = express();
 
   app.disable('x-powered-by');
+  applyHttpSecurity(app, { allowedOrigins, trustedProxies });
   // Large groups' guest lists exceed the default body limit.
   app.use('/v1/bookings', express.json({ limit: '64kb' }));
   app.use(express.json({ limit: '16kb' }));
@@ -74,11 +77,12 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
     });
   });
 
-  app.use((error, _request, response, _next) => {
-    if (error.type === 'entity.too.large') {
-      return response.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body is too large.' } });
-    }
-    return response.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'The request could not be completed.' } });
+  app.use((error, request, response, _next) => {
+    const status = error.type === 'entity.too.large' ? 413 : error.type === 'entity.parse.failed' ? 400 : 500;
+    logRequestFailure(logger, request, error, status);
+    if (response.headersSent) return response.destroy();
+    const code = status === 413 ? 'PAYLOAD_TOO_LARGE' : status === 400 ? 'INVALID_JSON' : 'INTERNAL_ERROR';
+    return response.status(status).json({ error: { code, message: 'The request could not be completed.' } });
   });
 
   return app;

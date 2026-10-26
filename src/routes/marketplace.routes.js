@@ -13,7 +13,7 @@ import { createRateLimiter } from '../utils/rateLimit.js';
 import { z } from 'zod';
 import { reportCategories, reportTargetTypes } from '../config/referenceData.js';
 import { resolveActiveDestinations, sellerProfileResponse } from '../services/destinations.js';
-import { findAudience, rerouteRequest, routeLabel, targetPublishedRequest } from '../services/routing.js';
+import { findAudience, rerouteRequest, routeLabel, routingDeclinePrefix, targetPublishedRequest } from '../services/routing.js';
 import { organizationIsActive } from '../services/organizationLifecycle.js';
 import { declineSchema, listNegotiations, loadOpenNegotiations, negotiationDto, negotiationSchema } from '../services/offerNegotiations.js';
 import { findConversation, sellerCanSeeRequest } from '../services/requestConversations.js';
@@ -21,6 +21,7 @@ import { loadAttachments } from '../services/marketplaceAttachments.js';
 import { convertMinorUnits, loadComparisonRates } from '../services/comparisonRates.js';
 import { createHotelRoomHold } from '../services/hotelRoomHolds.js';
 import { createAviatCrmItinerary } from '../services/aviatCrm.js';
+import { recordOrganizationEvent } from '../services/organizationAudit.js';
 
 const reportSchema = z.object({
   target_type: z.enum(reportTargetTypes.map((item) => item.value), { error: 'Choose what you are reporting.' }),
@@ -368,6 +369,7 @@ function requestDto(row) {
     responseDeadline: row.response_deadline,
     deadline: row.response_deadline ? new Date(row.response_deadline).toLocaleDateString('en', { day: '2-digit', month: 'short' }) : '',
     status: row.status,
+    lifecycleStatus: requestLifecycleStatus(row),
     visibility: row.visibility,
     closedAt: row.closed_at ?? null,
     offers: Number(row.offer_count ?? 0),
@@ -504,7 +506,20 @@ const aviatCrmExportSchema = z.object({
 
 // An award decision can be undone only while every award in it is still before booking confirmation.
 const agencyAwardColumns = `(SELECT MIN(a.created_at) FROM awards a WHERE a.request_id = r.id) AS awarded_at,
-  NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status <> 'awarded') AS award_undoable`;
+  NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status <> 'awarded') AS award_undoable,
+  (EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status = 'booked')
+    AND NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status NOT IN ('booked', 'cancelled'))) AS all_awards_booked`;
+
+// Booked is derived from the awards so stored request statuses (and every query that checks them) stay unchanged.
+function requestLifecycleStatus(row) {
+  return row.status === 'awarded' && row.all_awards_booked ? 'booked' : row.status;
+}
+
+function sellerResponseStatus(row) {
+  if (row.has_active_offer) return 'offered';
+  if (row.declined_at) return row.system_removed ? 'removed' : 'declined';
+  return row.viewed_at ? 'viewed' : 'not_viewed';
+}
 
 export function createMarketplaceRouter({ pool, storage = null, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = createAviatCrmItinerary, marketplaceReadRateLimit = config.rateLimits.marketplaceRead }) {
   const router = Router();
@@ -897,7 +912,60 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
       );
       if (!result.rowCount) return fail(response, 404, 'REQUEST_NOT_AVAILABLE', 'This request is not available to your organization.');
       const row = result.rows[0];
+      // Only the first open is recorded so the agency can tell whether a matched seller has looked at the request.
+      await pool.query(
+        'UPDATE request_targets SET viewed_at = NOW() WHERE request_id = $1 AND seller_organization_id = $2 AND viewed_at IS NULL',
+        [request.params.requestId, request.auth.organization_id],
+      );
       return response.json({ request: { ...row.seller_visible_snapshot, matchType: row.match_type ?? null, matchingProperties: row.matching_properties ?? [], tripChange: row.trip_version ? tripChangeDto(row) : null } });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.get('/requests/:requestId/seller-responses', async (request, response, next) => {
+    if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Seller responses are only available to the requesting agency.');
+    if (!uuidPattern.test(request.params.requestId)) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
+    try {
+      const owned = await pool.query(
+        'SELECT id, status, response_deadline FROM marketplace_requests WHERE id = $1 AND agency_organization_id = $2',
+        [request.params.requestId, request.auth.organization_id],
+      );
+      if (!owned.rowCount) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
+      // Decline text stays private to the seller; only verified sellers are listed.
+      const result = await pool.query(
+        `SELECT seller.id, seller.name, seller.business_type, t.match_type, t.matched_at, t.viewed_at, t.declined_at,
+                (t.declined_at IS NOT NULL AND t.decline_reason LIKE $3) AS system_removed,
+                EXISTS (SELECT 1 FROM offers f WHERE f.request_id = t.request_id AND f.seller_organization_id = t.seller_organization_id
+                  AND f.status IN ('submitted', 'shortlisted', 'accepted')) AS has_active_offer
+         FROM request_targets t
+         JOIN organizations seller ON seller.id = t.seller_organization_id
+         JOIN seller_profiles profile ON profile.organization_id = seller.id AND profile.verification_status = 'approved'
+         WHERE t.request_id = $1
+           AND EXISTS (SELECT 1 FROM marketplace_requests r WHERE r.id = t.request_id AND r.agency_organization_id = $2)
+         ORDER BY seller.name`,
+        [request.params.requestId, request.auth.organization_id, `${routingDeclinePrefix}%`],
+      );
+      const sellers = result.rows.map((row) => ({
+        organizationId: row.id,
+        name: row.name,
+        type: row.business_type,
+        matchType: row.match_type ?? null,
+        matchedAt: row.matched_at,
+        viewedAt: row.viewed_at ?? null,
+        declinedAt: row.system_removed ? null : row.declined_at ?? null,
+        responseStatus: sellerResponseStatus(row),
+      }));
+      const summary = { matched: 0, viewed: 0, offered: 0, declined: 0, notViewed: 0 };
+      for (const seller of sellers) {
+        if (seller.responseStatus === 'removed') continue;
+        summary.matched += 1;
+        if (seller.responseStatus === 'offered') summary.offered += 1;
+        else if (seller.responseStatus === 'declined') summary.declined += 1;
+        else if (seller.responseStatus === 'viewed') summary.viewed += 1;
+        else summary.notViewed += 1;
+      }
+      return response.json({ responseDeadline: owned.rows[0].response_deadline, status: owned.rows[0].status, summary, sellers });
     } catch (error) {
       return next(error);
     }
@@ -1404,6 +1472,7 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
          WHERE request_id = $1 AND status IN ('submitted', 'shortlisted')`,
         [row.id, input.data.note ?? 'Request cancelled by the agency.'],
       );
+      await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'request.cancelled', details: { requestId: row.id, requestCode: row.request_code, previousStatus: row.status } });
       await client.query('COMMIT');
       return response.json({ requestId: row.id, requestCode: row.request_code, status: 'cancelled' });
     } catch (error) {
@@ -2347,6 +2416,12 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
           await notify(client, outcome.seller_organization_id, 'offer_not_selected', 'Offer not selected', notSelectedReason ? `${summary} / Reason: ${notSelectedReason}` : summary, { requestId, requestCode, awardId: null, offerId: null, offerOptionId: null });
         }
       }
+      await recordOrganizationEvent(client, {
+        organizationId: request.auth.organization_id,
+        actorUserId: request.auth.user_id,
+        action: 'request.awarded',
+        details: { requestId, requestCode, awards: winners.map((winner) => ({ awardId: winner.id, offerId: winner.offer.id, offerOptionId: winner.optionId, sellerOrganizationId: winner.offer.seller_organization_id })), notSelectedOffers: outcomes.rows.length - winners.length },
+      });
       await client.query('COMMIT');
       const awards = winners.map((winner) => ({ id: winner.id, requestId, offerId: winner.offer.id, offerOptionId: winner.optionId, optionLabel: winner.optionLabel, sellerOrganizationId: winner.offer.seller_organization_id, status: 'awarded', roomHoldExpiresAt: winner.roomHold?.expires_at ?? null }));
       return response.status(201).json({ award: awards[0], awards, undoUntil: new Date(Date.now() + config.awards.undoWindowMs).toISOString() });
@@ -2400,6 +2475,12 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
       for (const offer of restored.rows) {
         await notify(client, offer.seller_organization_id, 'award_undone', 'Agency reopened its decision', `${requestCode} / ${destination} / The award was undone and your offer is active again.${input.data.reason ? ` Reason: ${input.data.reason}` : ''}`, { requestId, requestCode });
       }
+      await recordOrganizationEvent(client, {
+        organizationId: request.auth.organization_id,
+        actorUserId: request.auth.user_id,
+        action: 'request.award_undone',
+        details: { requestId, requestCode, awardIds: awards.rows.map((award) => award.id), status: reopened ? 'open' : 'closed', restoredOffers: restored.rowCount },
+      });
       await client.query('COMMIT');
       return response.json({ requestId, status: reopened ? 'open' : 'closed', restoredOffers: restored.rowCount });
     } catch (error) {

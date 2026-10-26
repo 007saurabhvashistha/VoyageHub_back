@@ -16,8 +16,11 @@ import { createSmtpEmailDelivery } from './services/smtpEmailDelivery.js';
 import { createStorage } from './services/storage/index.js';
 import { createMalwareScanner } from './services/malwareScanner.js';
 import { resolveEmailTokenEncryptionKey } from './utils/emailActionTokens.js';
+import { validateDeployment } from './config/deployment.js';
 
-const port = Number(process.env.PORT ?? 4000);
+process.env.NODE_ENV ??= 'production';
+validateDeployment();
+const port = config.port;
 const database = await createDatabase();
 const { pool } = database;
 const tokenEncryptionKey = resolveEmailTokenEncryptionKey();
@@ -27,9 +30,14 @@ const webhookEncryptionKey = resolveEmailTokenEncryptionKey(process.env.WEBHOOK_
 const emailDelivery = process.env.EMAIL_PROVIDER === 'smtp'
   ? createSmtpEmailDelivery({ pool, tokenEncryptionKey })
   : createResendEmailDelivery({ pool, tokenEncryptionKey });
+if (process.env.NODE_ENV === 'production' && !emailDelivery) {
+  await pool.end();
+  throw new Error('Production email delivery configuration is invalid.');
+}
 const storage = createStorage();
 const malwareScanner = createMalwareScanner();
-const app = createApp({ pool, emailDelivery, tokenEncryptionKey, mfaEncryptionKey, storage, guestDataEncryptionKey, webhookEncryptionKey });
+const allowedOrigins = [...new Set([...config.http.allowedOrigins, ...(process.env.APP_BASE_URL ? [new URL(process.env.APP_BASE_URL).origin] : [])])];
+const app = createApp({ pool, cookieName: config.cookieName, emailDelivery, tokenEncryptionKey, mfaEncryptionKey, storage, guestDataEncryptionKey, webhookEncryptionKey, allowedOrigins });
 const stopOutboxWorker = startNotificationOutboxWorker(pool, { deliver: emailDelivery });
 const stopDeadlineWorker = startRequestDeadlineWorker(pool);
 const stopReminderWorker = startReminderWorker(pool);
@@ -42,13 +50,7 @@ const stopDailySummaryWorker = startDailyNotificationSummaryWorker(pool, { inter
 const stopHotelRoomHoldWorker = startHotelRoomHoldWorker(pool);
 
 const server = app.listen(port, '0.0.0.0', () => {
-  console.log(`VoyageHub API listening on port ${port}`);
-  console.log(`Database mode: ${database.mode}`);
-  console.log(`External email delivery: ${emailDelivery ? 'configured' : 'blocked until provider settings are configured.'}`);
-  console.log(`Document storage: ${storage ? storage.provider : 'not configured; uploads are disabled.'}`);
-  console.log(`Malware scanning: ${malwareScanner ? malwareScanner.provider : 'not configured; uploaded documents stay unreadable until a scanner is configured.'}`);
-  console.log(`Guest-data encryption: ${guestDataEncryptionKey ? 'configured' : 'not configured; booking confirmation and guest details are disabled.'}`);
-  console.log(`Webhook signing: ${webhookEncryptionKey ? 'configured' : 'not configured; webhook endpoints cannot be created and queued events wait unsent.'}`);
+  console.info('VoyageHub API started.');
 });
 
 async function shutdown() {

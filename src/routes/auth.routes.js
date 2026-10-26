@@ -6,7 +6,7 @@ import { config, isCountryCode } from '../config/index.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
 import { businessTypes, capabilities, coverageModes } from '../config/referenceData.js';
 import { capabilitiesFor, requireCapability } from '../services/permissions.js';
-import { recordOrganizationEvent } from '../services/organizationAudit.js';
+import { recordOrganizationEvent, recordUserSecurityEvent } from '../services/organizationAudit.js';
 import { parseWith } from '../utils/validation.js';
 import { encryptEmailActionToken, hashEmailActionToken } from '../utils/emailActionTokens.js';
 import { decryptSecret, encryptSecret } from '../utils/encryption.js';
@@ -240,7 +240,8 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
   const authLimiter = createRateLimiter(config.rateLimits.auth, 'Too many attempts. Try again later.');
   const loginLimiter = createRateLimiter(config.rateLimits.auth, 'Too many failed sign-in attempts. Try again later.', { skipSuccessfulRequests: true });
   const emailActionLimiter = createRateLimiter(config.rateLimits.emailAction, 'Too many email security requests. Try again later.');
-  const mfaLimiter = createRateLimiter(config.rateLimits.mfa, 'Too many MFA attempts. Try again later.');
+  const emailConfirmationLimiter = createRateLimiter(config.rateLimits.emailAction, 'Too many email security confirmations. Try again later.');
+  const mfaLimiter = createRateLimiter(config.rateLimits.mfa, 'Too many MFA attempts. Try again later.', { skipSuccessfulRequests: true });
 
   router.post('/register', authLimiter, async (request, response, next) => {
     const input = validRegistration(request.body ?? {});
@@ -417,6 +418,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
            last_totp_code_hash = $2, last_totp_accepted_at = NOW(), updated_at = NOW() WHERE user_id = $1`,
         [request.auth.user_id, hashTotpCode(code)],
       );
+      await recordUserSecurityEvent(client, { userId: request.auth.user_id, action: 'mfa.enabled' });
       await client.query('COMMIT');
       return response.json({ enabled: true, recoveryCodes });
     } catch (error) {
@@ -519,6 +521,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
           [randomUUID(), request.auth.user_id, hashRecoveryCode(recoveryCode)],
         );
       }
+      await recordUserSecurityEvent(client, { userId: request.auth.user_id, action: 'mfa.recovery_codes_rotated' });
       await client.query('COMMIT');
       return response.json({ recoveryCodes });
     } catch (error) {
@@ -542,7 +545,8 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
         return apiError(response, 401, 'MFA_CODE_INVALID', 'Enter a current TOTP or unused recovery code to disable MFA.');
       }
       await client.query('DELETE FROM user_mfa WHERE user_id = $1', [request.auth.user_id]);
-      await client.query('DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2', [request.auth.user_id, request.sessionTokenHash]);
+      const revoked = await client.query('DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2', [request.auth.user_id, request.sessionTokenHash]);
+      await recordUserSecurityEvent(client, { userId: request.auth.user_id, action: 'mfa.disabled', details: { otherSessionsRevoked: revoked.rowCount } });
       await client.query('COMMIT');
       return response.json({ enabled: false, otherSessionsRevoked: true });
     } catch (error) {
@@ -581,7 +585,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
     }
   });
 
-  router.post('/verify-email/confirm', emailActionLimiter, async (request, response, next) => {
+  router.post('/verify-email/confirm', emailConfirmationLimiter, async (request, response, next) => {
     const token = typeof request.body?.token === 'string' ? request.body.token : '';
     if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return apiError(response, 400, 'EMAIL_TOKEN_INVALID', 'This email verification link is invalid or expired.');
     if (!pool) return apiError(response, 503, 'DATABASE_NOT_CONFIGURED', 'Account service is unavailable.');
@@ -644,7 +648,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
     }
   });
 
-  router.post('/password-reset/complete', emailActionLimiter, async (request, response, next) => {
+  router.post('/password-reset/complete', emailConfirmationLimiter, async (request, response, next) => {
     const token = typeof request.body?.token === 'string' ? request.body.token : '';
     const password = typeof request.body?.password === 'string' ? request.body.password : '';
     if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return apiError(response, 400, 'RESET_TOKEN_INVALID', 'This password reset link is invalid or expired.');
@@ -671,7 +675,8 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
          WHERE user_id = $1 AND purpose = 'password_reset' AND used_at IS NULL`,
         [userId],
       );
-      await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [userId]);
+      const revoked = await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [userId]);
+      await recordUserSecurityEvent(client, { userId, action: 'password.reset_completed', details: { sessionsRevoked: revoked.rowCount } });
       await client.query('COMMIT');
       return response.json({ reset: true, sessionsRevoked: true });
     } catch (error) {
@@ -927,6 +932,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
         [request.params.sessionId, request.auth.user_id],
       );
       if (!removed.rowCount) return apiError(response, 404, 'SESSION_NOT_FOUND', 'Active session was not found.');
+      await recordUserSecurityEvent(pool, { userId: request.auth.user_id, action: 'session.revoked', details: { sessionId: request.params.sessionId, current: request.params.sessionId === request.auth.session_id } });
       if (request.params.sessionId === request.auth.session_id) response.clearCookie(cookieName, { httpOnly: true, secure: secureCookies, sameSite: 'lax', path: '/' });
       return response.status(204).end();
     } catch (error) {
@@ -937,6 +943,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
   router.post('/sessions/sign-out-everywhere', (request, response, next) => loadSession(pool, request, response, next), requireCsrf, (request, response, next) => requireActiveAccount(pool, request, response, next), async (request, response, next) => {
     try {
       const removed = await pool.query('DELETE FROM auth_sessions WHERE user_id = $1', [request.auth.user_id]);
+      await recordUserSecurityEvent(pool, { userId: request.auth.user_id, action: 'session.signed_out_everywhere', details: { revokedSessions: removed.rowCount } });
       response.clearCookie(cookieName, { httpOnly: true, secure: secureCookies, sameSite: 'lax', path: '/' });
       return response.json({ revokedSessions: removed.rowCount });
     } catch (error) {

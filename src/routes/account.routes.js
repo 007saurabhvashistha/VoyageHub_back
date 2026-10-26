@@ -14,6 +14,18 @@ import { loadSession, requireCsrf } from './auth.routes.js';
 
 const deletionSchema = z.object({ password: z.string().min(1, 'Enter your password to confirm.').max(200) });
 
+const exportFields = {
+  request: ['id', 'request_code', 'destination', 'destination_country', 'travel_start_date', 'travel_end_date', 'travel_month', 'nights', 'adults', 'children', 'infants', 'child_ages', 'special_requests', 'group_type', 'hotel_category', 'room_count', 'meal_plan', 'services', 'budget_min_minor', 'budget_max_minor', 'budget_currency', 'response_deadline', 'visibility', 'status', 'published_at', 'created_at', 'updated_at', 'requirement_type'],
+  offer: ['id', 'request_id', 'request_code', 'offer_kind', 'total_minor', 'rate_per_night_minor', 'room_type', 'currency', 'inclusions', 'exclusions', 'meal_plan', 'cancellation_policy', 'validity_until', 'status', 'outcome_reason', 'deposit_percent', 'balance_due_days_before_travel', 'payment_notes', 'free_cancellation_until', 'room_count', 'taxes_included', 'availability_confirmed', 'hotel_category', 'option_label', 'itinerary', 'created_at', 'updated_at'],
+  lineItem: ['position', 'item_type', 'description', 'quantity', 'unit_price_minor', 'line_total_minor'],
+  option: ['id', 'position', 'label', 'hotel_category', 'total_minor', 'rate_per_night_minor', 'room_type', 'meal_plan', 'notes'],
+  award: ['id', 'request_id', 'offer_id', 'offer_option_id', 'status', 'created_at', 'booking_confirmed_at', 'seller_confirmation_number', 'seller_confirmation_note', 'seller_confirmed_at'],
+};
+
+function exportRecord(row, fields) {
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(row, field)).map((field) => [field, row[field]]));
+}
+
 function fail(response, status, code, message) {
   return response.status(status).json({ error: { code, message } });
 }
@@ -73,7 +85,7 @@ async function buildExport(pool, auth) {
     legalAcceptances: acceptances.rows.map((row) => ({ documentType: row.document_type, version: row.version, title: row.title, acceptedAt: row.accepted_at })),
     messagesSent: messages.rows.map((row) => ({ requestCode: row.request_code, body: row.body, createdAt: row.created_at })),
     reportsFiled: reports.rows.map((row) => ({ targetType: row.target_type, category: row.category, details: row.details, status: row.status, createdAt: row.created_at })),
-    auditEvents: auditEvents.rows.map((row) => ({ action: row.action, details: row.details, createdAt: row.created_at })),
+    auditEvents: auditEvents.rows.map((row) => ({ action: row.action, createdAt: row.created_at })),
   };
 
   // Organization records are business data; only owners and managers may export them.
@@ -111,9 +123,9 @@ async function buildExport(pool, auth) {
       ),
     ]);
     const itemsByOffer = new Map();
-    for (const item of lineItems.rows) itemsByOffer.set(item.offer_id, [...(itemsByOffer.get(item.offer_id) ?? []), item]);
+    for (const item of lineItems.rows) itemsByOffer.set(item.offer_id, [...(itemsByOffer.get(item.offer_id) ?? []), exportRecord(item, exportFields.lineItem)]);
     const optionsByOffer = new Map();
-    for (const option of options.rows) optionsByOffer.set(option.offer_id, [...(optionsByOffer.get(option.offer_id) ?? []), option]);
+    for (const option of options.rows) optionsByOffer.set(option.offer_id, [...(optionsByOffer.get(option.offer_id) ?? []), exportRecord(option, exportFields.option)]);
     data.organization = {
       id: organizationId,
       name: auth.organization_name,
@@ -121,9 +133,9 @@ async function buildExport(pool, auth) {
       countryCode: auth.country_code,
       sellerProfile: sellerProfile.rows[0] ?? null,
       coverage: coverage.rows,
-      requests: requests.rows,
-      offers: offers.rows.map((row) => ({ ...row, line_items: itemsByOffer.get(row.id) ?? [], options: optionsByOffer.get(row.id) ?? [] })),
-      awards: awards.rows,
+      requests: requests.rows.map((row) => exportRecord(row, exportFields.request)),
+      offers: offers.rows.map((row) => ({ ...exportRecord(row, exportFields.offer), line_items: itemsByOffer.get(row.id) ?? [], options: optionsByOffer.get(row.id) ?? [] })),
+      awards: awards.rows.map((row) => exportRecord(row, exportFields.award)),
       attachments: attachments.rows,
       hotelInventory: inventory.rows,
       verificationDocuments: documents.rows,
@@ -163,34 +175,47 @@ export function createAccountRouter({ pool, cookieName, secureCookies }) {
         return fail(response, 401, 'INVALID_PASSWORD', 'The password is incorrect.');
       }
       await client.query('BEGIN');
-      const members = await client.query(
-        'SELECT user_id, access_role FROM organization_memberships WHERE organization_id = $1 FOR UPDATE',
-        [request.auth.organization_id],
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [request.auth.user_id]);
+      const organizations = await client.query(
+        `SELECT organization.id FROM organizations organization
+         JOIN organization_memberships membership ON membership.organization_id = organization.id
+         WHERE membership.user_id = $1 ORDER BY organization.id FOR UPDATE OF organization`,
+        [request.auth.user_id],
       );
-      const otherMembers = members.rows.filter((row) => row.user_id !== request.auth.user_id);
-      const otherOwners = otherMembers.filter((row) => row.access_role === 'owner');
-      if (request.auth.access_role === 'owner' && otherMembers.length && !otherOwners.length) {
-        await client.query('ROLLBACK');
-        return fail(response, 409, 'OWNERSHIP_TRANSFER_REQUIRED', 'Make another team member an owner, or remove the other members, before deleting your account.');
+      const closingOrganizationIds = [];
+      for (const organization of organizations.rows) {
+        const members = await client.query(
+          'SELECT user_id, access_role FROM organization_memberships WHERE organization_id = $1 FOR UPDATE',
+          [organization.id],
+        );
+        const ownMembership = members.rows.find((row) => row.user_id === request.auth.user_id);
+        const otherMembers = members.rows.filter((row) => row.user_id !== request.auth.user_id);
+        if (ownMembership?.access_role === 'owner' && otherMembers.length && !otherMembers.some((row) => row.access_role === 'owner')) {
+          await client.query('ROLLBACK');
+          return fail(response, 409, 'OWNERSHIP_TRANSFER_REQUIRED', 'Transfer ownership or remove the other members in every organization you own before deleting your account.');
+        }
+        if (!otherMembers.length) closingOrganizationIds.push(organization.id);
       }
       const graceDays = await getSetting(client, 'account_deletion_grace_days');
       const scheduledFor = deletionDate(new Date(), graceDays);
       await client.query('UPDATE users SET deletion_requested_at = NOW(), deletion_scheduled_for = $2 WHERE id = $1', [request.auth.user_id, scheduledFor]);
       let windDown = { withdrawnOffers: 0, cancelledRequests: 0 };
-      const closesOrganization = otherMembers.length === 0;
-      if (closesOrganization) {
+      const closesOrganization = closingOrganizationIds.includes(request.auth.organization_id);
+      for (const organizationId of closingOrganizationIds) {
         await client.query(
           'UPDATE organizations SET closure_requested_at = NOW(), closure_scheduled_for = $2 WHERE id = $1',
-          [request.auth.organization_id, scheduledFor],
+          [organizationId, scheduledFor],
         );
         await client.query(
           'UPDATE organization_invitations SET revoked_at = NOW() WHERE organization_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL',
-          [request.auth.organization_id],
+          [organizationId],
         );
-        windDown = await windDownMarketplaceActivity(client, request.auth.organization_id, {
+        const outcome = await windDownMarketplaceActivity(client, organizationId, {
           offerNotice: { title: 'Offer withdrawn', message: 'The seller closed their account' },
           requestNotice: { title: 'Request cancelled', message: 'The agency closed their account' },
         });
+        windDown.withdrawnOffers += outcome.withdrawnOffers;
+        windDown.cancelledRequests += outcome.cancelledRequests;
       }
       await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [request.auth.user_id]);
       await recordOrganizationEvent(client, {
@@ -198,7 +223,7 @@ export function createAccountRouter({ pool, cookieName, secureCookies }) {
         actorUserId: request.auth.user_id,
         action: 'account.deletion_requested',
         targetUserId: request.auth.user_id,
-        details: { scheduledFor: scheduledFor.toISOString(), closesOrganization, ...windDown },
+        details: { scheduledFor: scheduledFor.toISOString(), closesOrganization, closingOrganizationCount: closingOrganizationIds.length, ...windDown },
       });
       await client.query('COMMIT');
       response.clearCookie(cookieName, { httpOnly: true, secure: secureCookies, sameSite: 'lax', path: '/' });
@@ -221,8 +246,10 @@ export function createAccountRouter({ pool, cookieName, secureCookies }) {
         [request.auth.user_id],
       );
       await client.query(
-        'UPDATE organizations SET closure_requested_at = NULL, closure_scheduled_for = NULL WHERE id = $1 AND closed_at IS NULL',
-        [request.auth.organization_id],
+        `UPDATE organizations SET closure_requested_at = NULL, closure_scheduled_for = NULL
+         WHERE id IN (SELECT organization_id FROM organization_memberships WHERE user_id = $1)
+           AND closure_scheduled_for = $2 AND closed_at IS NULL`,
+        [request.auth.user_id, request.auth.deletion_scheduled_for],
       );
       await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'account.deletion_cancelled', targetUserId: request.auth.user_id });
       await client.query('COMMIT');

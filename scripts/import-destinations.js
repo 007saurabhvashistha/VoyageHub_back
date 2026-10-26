@@ -113,14 +113,14 @@ try {
       const result = await backfill(pool);
       results.backfill = { sellers: result.sellers, hotels: result.hotels, requests: result.requests, unmatched: result.unmatched.length };
       console.log(`Backfill checked ${result.sellers} seller coverage lists, ${result.hotels} hotel cities and ${result.requests} requests.`);
-      for (const line of result.unmatched) console.log(`  Not matched, fix manually: ${line}`);
+      if (result.unmatched.length) console.log(`${result.unmatched.length} unmatched record(s) need private review; values are omitted from logs.`);
     }
     await recordOperationRun(pool, { kind: 'destination_import', status: 'succeeded', startedAt, finishedAt: new Date(), details: results });
     console.log('Destination data from GeoNames (geonames.org) is licensed under CC BY 4.0.');
   }
 } catch (error) {
-  console.error(error.message.startsWith('GeoNames') || error.message.startsWith('The ') ? error.message : 'Destination import failed. Verify network and database access.');
-  await recordOperationRun(pool, { kind: 'destination_import', status: 'failed', startedAt, finishedAt: new Date(), details: { error: error.message.slice(0, 300) } }).catch(() => {});
+  console.error('Destination import failed. Verify import options, network and database access.');
+  await recordOperationRun(pool, { kind: 'destination_import', status: 'failed', startedAt, finishedAt: new Date(), details: { error: 'Destination import failed. Verify import options, network and database access.' } }).catch(() => {});
   process.exitCode = 1;
 } finally {
   await close();

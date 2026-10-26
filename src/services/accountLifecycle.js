@@ -27,8 +27,8 @@ export async function anonymizeUser(client, userId) {
   await client.query('DELETE FROM notification_outbox WHERE recipient_user_id = $1', [userId]);
   await client.query(
     `UPDATE organization_invitations SET email = $2, revoked_at = COALESCE(revoked_at, NOW())
-     WHERE lower(email) = lower($1) AND accepted_at IS NULL`,
-    [previousEmail, anonymizedEmail(userId)],
+      WHERE lower(email) = lower($1) OR accepted_user_id = $3`,
+        [previousEmail, anonymizedEmail(userId), userId],
   );
   await client.query(
     `UPDATE organization_audit_events SET details = details - 'email'
