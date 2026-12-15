@@ -71,8 +71,8 @@ export function startDailyNotificationSummaryWorker(pool, { intervalMs, logger =
     active = true;
     try {
       await processDailyNotificationSummaries(pool);
-    } catch {
-      logger.error('Daily notification summary processing failed.');
+    } catch (error) {
+      logger.error('Daily notification summary processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

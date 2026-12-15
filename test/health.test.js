@@ -14,10 +14,11 @@ test('versioned liveness endpoint reports the API as available', async (context)
   const response = await fetch(`http://127.0.0.1:${address.port}/v1/health/live`);
 
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    status: 'ok',
-    service: 'voyagehub-api',
-  });
+  const body = await response.json();
+  assert.equal(body.status, 'ok');
+  assert.equal(body.service, 'voyagehub-api');
+  assert.equal(Number.isInteger(body.uptimeSeconds), true);
+  assert.match(response.headers.get('x-request-id'), /^[0-9a-f-]{36}$/);
 });
 
 test('unknown routes return a stable JSON error envelope', async (context) => {

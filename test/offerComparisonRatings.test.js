@@ -23,7 +23,9 @@ async function startApp(context) {
   for (const migration of migrations) await pool.exec(migration);
   const country = await createDestination(pool, { kind: 'country', countryCode: 'AQ' });
   const city = await createDestination(pool, { kind: 'city', name: 'Test Place', countryCode: 'AQ', parentId: country.id });
-  const server = createApp({ pool, secureCookies: false, tokenEncryptionKey: tokenKey, mfaEncryptionKey: mfaKey, emailDelivery: async () => {} }).listen(0, '127.0.0.1');
+  const server = createApp({ pool, secureCookies: false, tokenEncryptionKey: tokenKey, mfaEncryptionKey: mfaKey, emailDelivery: async () => {},
+    // Hermetic: no live FX calls. Same-currency offers are still ranked without a rate.
+    comparisonRateFetch: async () => { throw new Error('rate provider offline in tests'); } }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   pools.set(baseUrl, pool);

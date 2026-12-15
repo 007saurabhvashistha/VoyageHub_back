@@ -324,8 +324,8 @@ export function startDocumentExpiryWorker(pool, { intervalMs = config.documents.
     try {
       const result = await processDocumentExpiryReminders(pool);
       if (result.failures) logger.error(`Document expiry reminders left ${result.failures} record(s) for the next run.`);
-    } catch {
-      logger.error('Document expiry reminder processing failed.');
+    } catch (error) {
+      logger.error('Document expiry reminder processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }
@@ -349,8 +349,8 @@ export function startDocumentScanWorker(pool, { storage, scanner, intervalMs = c
     try {
       const result = await processDocumentScans(pool, { storage, scanner });
       if (result.failed) logger.error(`Malware scanning gave up on ${result.failed} document(s).`);
-    } catch {
-      logger.error('Document scan processing failed.');
+    } catch (error) {
+      logger.error('Document scan processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

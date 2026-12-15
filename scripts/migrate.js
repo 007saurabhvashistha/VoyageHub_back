@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { createDatabase } from '../src/db/connect.js';
 
 const { pool, close, mode } = await createDatabase();
+// Serialize concurrent runners (for example two deploys starting at once). Not needed for the embedded database.
+const lockClient = mode === 'managed-postgresql' ? await pool.connect() : null;
 try {
+  if (lockClient) await lockClient.query('SELECT pg_advisory_lock(hashtext($1))', ['voyagehub_schema_migrations']);
+  let appliedCount = 0;
   const migrationDirectory = fileURLToPath(new URL('../db/migrations/', import.meta.url));
   const migrations = (await readdir(migrationDirectory)).filter((name) => name.endsWith('.sql')).sort();
   for (const name of migrations) {
@@ -24,10 +28,18 @@ try {
     else await pool.query(migration);
     await pool.query('INSERT INTO schema_migrations(version) VALUES ($1) ON CONFLICT (version) DO NOTHING', [version]);
     console.log(`Applied ${name} using ${mode}.`);
+    appliedCount += 1;
   }
-} catch {
-  console.error('Database migration failed. Verify database access and schema permissions.');
+  console.log(appliedCount ? `Applied ${appliedCount} migration(s).` : 'Database schema is up to date.');
+} catch (error) {
+  // The message names the failing statement; it never includes the connection string.
+  console.error(`Database migration failed: ${error?.message ?? 'unknown error'}`);
+  console.error('Verify database access and schema permissions, fix the cause, and run the migration again.');
   process.exitCode = 1;
 } finally {
+  if (lockClient) {
+    await lockClient.query('SELECT pg_advisory_unlock(hashtext($1))', ['voyagehub_schema_migrations']).catch(() => {});
+    lockClient.release();
+  }
   await close();
 }

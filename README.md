@@ -12,8 +12,36 @@ Standalone backend foundation for Lead Exchange. It has no runtime dependency on
 ```powershell
 npm install
 npm run db:migrate
+npm run db:seed-demo   # optional: demo agency, DMC, hotel and admin accounts (development only)
 npm run dev
 ```
+
+### Local development without cloud services
+
+Set these in `.env` to exercise every workflow on one machine. Each one is refused at startup when `NODE_ENV=production`:
+
+| Setting | Effect |
+|---|---|
+| `EMAIL_PROVIDER=console` | Verification and password-reset emails (with their links) are printed in the API log and saved under `.data/mail`. |
+| `STORAGE_PROVIDER=local` | Documents, vouchers, attachments and hotel photos are stored under `.data/storage`. Downloads use HMAC-signed links that expire like the S3/Azure ones (`LOCAL_STORAGE_PUBLIC_URL`, default `http://localhost:4000`). |
+| `MALWARE_SCANNER=development` | Marks uploads clean so approvals can proceed; it blocks only the EICAR test file. Use `clamav` for real scanning. |
+
+`npm run db:seed-demo` registers four accounts through the real registration API and marks them verified/approved (password `Demo@12345`, or `DEMO_PASSWORD`):
+
+| Email | Business type | Notes |
+|---|---|---|
+| `agency@demo.voyagehub.test` | Travel agency | Verified agency |
+| `dmc@demo.voyagehub.test` | DMC | Approved; covers Rajasthan |
+| `hotel@demo.voyagehub.test` | Hotel | Approved; property in Jaipur |
+| `admin@demo.voyagehub.test` | Travel agency | Platform admin; MFA enrollment is required on first sign-in |
+
+A request for Jaipur reaches the DMC (itinerary requests) and the hotel (hotel-only requests).
+
+### HTTP hardening
+
+Every response carries an `X-Request-Id` (a well-formed inbound value is kept), security headers (`nosniff`, `DENY` framing, a deny-all CSP, HSTS when cookies are secure) and `Cache-Control: no-store`. Malformed JSON answers `400 INVALID_JSON`; unexpected failures answer `500` with the request id and are logged as one structured JSON line with credentials and personal fields redacted. CORS is off unless `CORS_ALLOWED_ORIGINS` lists the frontend origin (only needed when the frontend calls the API cross-origin instead of through a proxy). Behind a load balancer set `TRUST_PROXY_HOPS` so rate limits see client IPs. The server stops background workers and drains connections on `SIGINT`/`SIGTERM`, forcing exit after 10 seconds.
+
+The migration runner takes a PostgreSQL advisory lock, so concurrent deploys apply each migration once, and prints the failing statement's error.
 
 Registration and login are backed by PostgreSQL. Migrations create identity, seller profiles, requests, targeted access, private offers, awards, hotel inventory, verification and profile-change audit records, notifications, request conversations, and a transactional per-member notification outbox. The migration runner applies only versions missing from `schema_migrations`. `DATABASE_URL` can point to a dedicated managed PostgreSQL database; production startup requires it. Do not point it at Aviat CRM.
 

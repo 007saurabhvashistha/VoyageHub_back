@@ -94,7 +94,10 @@ const envSchema = z.object({
   GRIEVANCE_OFFICER_EMAIL: z.email().optional(),
   GRIEVANCE_OFFICER_PHONE: optionalText(40),
   GRIEVANCE_OFFICER_ADDRESS: optionalText(500),
-  STORAGE_PROVIDER: z.enum(['s3', 'azure']).optional(),
+  // 'local' stores files on this machine's disk and is refused when NODE_ENV=production.
+  STORAGE_PROVIDER: z.enum(['s3', 'azure', 'local']).optional(),
+  LOCAL_STORAGE_DIRECTORY: z.string().trim().min(1).default('.data/storage'),
+  LOCAL_STORAGE_PUBLIC_URL: z.url().default('http://localhost:4000'),
   STORAGE_KEY_PREFIX: z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'STORAGE_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('verification-documents'),
   S3_BUCKET: optionalText(255),
   S3_REGION: optionalText(64),
@@ -109,7 +112,13 @@ const envSchema = z.object({
   AZURE_STORAGE_ACCOUNT_NAME: optionalText(64),
   AZURE_STORAGE_ACCOUNT_KEY: optionalText(256),
   AZURE_STORAGE_ENDPOINT: z.url().optional(),
-  MALWARE_SCANNER: z.enum(['clamav']).optional(),
+  // 'development' only blocks the EICAR test signature and is refused when NODE_ENV=production.
+  MALWARE_SCANNER: z.enum(['clamav', 'development']).optional(),
+  // Comma-separated browser origins allowed to call the API directly (a separately deployed frontend).
+  CORS_ALLOWED_ORIGINS: textList(/^https?:\/\/[^\s/]+$/, 'CORS_ALLOWED_ORIGINS must be comma-separated origins such as https://app.example.com').default([]),
+  // Number of reverse proxies in front of the API (for client IPs in rate limits); 0 when exposed directly.
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
   CLAMAV_HOST: optionalText(255),
   CLAMAV_PORT: positiveInt(3310),
   CLAMAV_SOCKET: optionalText(255),
@@ -171,6 +180,10 @@ function storageConfig(parsed) {
   return {
     provider: parsed.STORAGE_PROVIDER,
     keyPrefix: parsed.STORAGE_KEY_PREFIX.replace(/\/+$/, ''),
+    local: {
+      directory: parsed.LOCAL_STORAGE_DIRECTORY,
+      publicUrl: parsed.LOCAL_STORAGE_PUBLIC_URL.replace(/\/+$/, ''),
+    },
     s3: {
       bucket: parsed.S3_BUCKET,
       region: parsed.S3_REGION,
@@ -194,6 +207,11 @@ export function loadConfig(env = process.env) {
   const parsed = envSchema.parse(env);
   if (parsed.WEBHOOK_ALLOW_INSECURE_URLS && env.NODE_ENV === 'production') {
     throw new Error('WEBHOOK_ALLOW_INSECURE_URLS must not be enabled in production.');
+  }
+  if (env.NODE_ENV === 'production') {
+    if (parsed.STORAGE_PROVIDER === 'local') throw new Error('STORAGE_PROVIDER=local is for development only; use s3 or azure in production.');
+    if (parsed.MALWARE_SCANNER === 'development') throw new Error('MALWARE_SCANNER=development is for development only; use clamav in production.');
+    if (env.EMAIL_PROVIDER === 'console') throw new Error('EMAIL_PROVIDER=console is for development only; use resend or smtp in production.');
   }
   return {
     emailVerificationRequired: parsed.EMAIL_VERIFICATION_REQUIRED,
@@ -252,6 +270,11 @@ export function loadConfig(env = process.env) {
       publicApi: { windowMs: 60000, limit: parsed.PUBLIC_API_RATE_LIMIT_PER_MINUTE },
     },
     storage: storageConfig(parsed),
+    http: {
+      corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
+      trustProxyHops: parsed.TRUST_PROXY_HOPS,
+    },
+    logLevel: parsed.LOG_LEVEL,
     malwareScanner: parsed.MALWARE_SCANNER
       ? { provider: parsed.MALWARE_SCANNER, host: parsed.CLAMAV_HOST ?? null, port: parsed.CLAMAV_PORT, socket: parsed.CLAMAV_SOCKET ?? null, timeoutMs: parsed.CLAMAV_TIMEOUT_MS }
       : null,

@@ -1658,10 +1658,14 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
           comparisonLabels: [],
         };
       });
-      const validPrices = offers.filter((offer) => offer.comparisonTotalMinor != null);
-      if (validPrices.length === offers.length && offers.length) {
-        const lowest = Math.min(...validPrices.map((offer) => offer.comparisonTotalMinor));
-        for (const offer of offers) if (offer.comparisonTotalMinor === lowest) offer.comparisonLabels.push('lowest');
+      // Rank on converted totals when every offer has a rate; offers quoted in one currency need no
+      // conversion, so they still get a "lowest" label when the rate provider is unavailable.
+      const allConverted = offers.length > 0 && offers.every((offer) => offer.comparisonTotalMinor != null);
+      const singleCurrency = offers.length > 0 && offers.every((offer) => offer.currency === offers[0].currency && offer.estimatedTotalMinor != null);
+      const priceOf = allConverted ? (offer) => offer.comparisonTotalMinor : singleCurrency ? (offer) => offer.estimatedTotalMinor : null;
+      if (priceOf) {
+        const lowest = Math.min(...offers.map(priceOf));
+        for (const offer of offers) if (priceOf(offer) === lowest) offer.comparisonLabels.push('lowest');
       }
       const ratedOffers = offers.filter((offer) => offer.sellerRatingAverage != null && offer.sellerRatingCount >= 1 && offer.sellerRatingAverage >= 4.0);
       if (ratedOffers.length) {

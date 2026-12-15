@@ -80,8 +80,8 @@ export function startAccountRetentionWorker(pool, { storage = null, intervalMs =
       const guestData = await processGuestDataRetention(pool, { storage });
       if (guestData.failures) logger.error(`Guest-data retention left ${guestData.failures} voucher file(s) for the next run.`);
       await processWebhookDeliveryRetention(pool);
-    } catch {
-      logger.error('Account retention processing failed.');
+    } catch (error) {
+      logger.error('Account retention processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

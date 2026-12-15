@@ -17,7 +17,10 @@
     "admin:demote": "node scripts/demote-admin.js",
     "account:verify": "node scripts/verify-account.js",
     "destinations:import": "node scripts/import-destinations.js",
-    "routing:launch": "node scripts/launch-routing.js"
+    "routing:launch": "node scripts/launch-routing.js",
+    "db:seed-demo": "node scripts/seed-demo.js",
+    "setup": "npm run db:migrate && npm run db:seed-demo",
+    "check": "node --check src/server.js && npm test"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",

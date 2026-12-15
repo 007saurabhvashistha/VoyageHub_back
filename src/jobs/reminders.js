@@ -85,8 +85,8 @@ export function startReminderWorker(pool, { intervalMs = config.reminders.interv
     active = true;
     try {
       await processReminders(pool);
-    } catch {
-      logger.error('Reminder processing failed.');
+    } catch (error) {
+      logger.error('Reminder processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

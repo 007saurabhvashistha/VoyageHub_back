@@ -53,8 +53,8 @@ export function startAlertDigestWorker(pool, { intervalMs, logger = console }) {
     active = true;
     try {
       await processAlertDigests(pool);
-    } catch {
-      logger.error('Lead alert digest processing failed.');
+    } catch (error) {
+      logger.error('Lead alert digest processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }
