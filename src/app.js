@@ -17,13 +17,18 @@ import { createTrustRouter } from './routes/trust.routes.js';
 import { createApiTokenRouter, createPublicApiRouter } from './routes/publicApi.routes.js';
 import { createReportsRouter } from './routes/reports.routes.js';
 import { config } from './config/index.js';
-import { applyHttpSecurity, logRequestFailure } from './utils/httpSecurity.js';
+import { accessLog, applyHttpSecurity, logRequestFailure, requestId } from './utils/httpSecurity.js';
+import { logger as defaultLogger } from './utils/logger.js';
 
-export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, logger = console } = {}) {
+export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false } = {}) {
   const app = express();
 
   app.disable('x-powered-by');
-  applyHttpSecurity(app, { allowedOrigins, trustedProxies });
+  app.use(requestId());
+  if (logRequests) app.use(accessLog(logger));
+  applyHttpSecurity(app, { allowedOrigins: corsAllowedOrigins ?? allowedOrigins, trustedProxies, trustProxyHops });
+  if (storage?.provider === 'local' && typeof storage.createRouter === 'function') app.use('/v1/local-storage', storage.createRouter());
+
   // Large groups' guest lists exceed the default body limit.
   app.use('/v1/bookings', express.json({ limit: '64kb' }));
   app.use(express.json({ limit: '16kb' }));
@@ -34,6 +39,7 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
     response.status(200).json({
       status: 'ok',
       service: 'voyagehub-api',
+      uptimeSeconds: Math.round(process.uptime()),
     });
   });
 
@@ -78,11 +84,23 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   });
 
   app.use((error, request, response, _next) => {
-    const status = error.type === 'entity.too.large' ? 413 : error.type === 'entity.parse.failed' ? 400 : 500;
+    const status = error.type === 'entity.too.large' ? 413
+      : error.type === 'entity.parse.failed' ? 400
+        : error.type === 'encoding.unsupported' || error.type === 'charset.unsupported' ? 415
+          : 500;
     logRequestFailure(logger, request, error, status);
     if (response.headersSent) return response.destroy();
-    const code = status === 413 ? 'PAYLOAD_TOO_LARGE' : status === 400 ? 'INVALID_JSON' : 'INTERNAL_ERROR';
-    return response.status(status).json({ error: { code, message: 'The request could not be completed.' } });
+    const code = status === 413 ? 'PAYLOAD_TOO_LARGE'
+      : status === 400 ? 'INVALID_JSON'
+        : status === 415 ? 'UNSUPPORTED_ENCODING'
+          : 'INTERNAL_ERROR';
+    return response.status(status).json({
+      error: {
+        code,
+        message: 'The request could not be completed.',
+        ...(status >= 500 ? { requestId: request.id } : {}),
+      },
+    });
   });
 
   return app;

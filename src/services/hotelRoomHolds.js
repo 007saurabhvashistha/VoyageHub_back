@@ -118,8 +118,8 @@ export function startHotelRoomHoldWorker(pool, { intervalMs = config.deadlineJob
     active = true;
     try {
       await processHotelRoomHolds(pool);
-    } catch {
-      logger.error('Hotel room hold processing failed.');
+    } catch (error) {
+      logger.error('Hotel room hold processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

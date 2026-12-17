@@ -1,27 +1,110 @@
 import { randomUUID } from 'node:crypto';
-import cors from 'cors';
+import corsMiddleware from 'cors';
 import helmet from 'helmet';
 
-export function applyHttpSecurity(app, { allowedOrigins = [], trustedProxies = [] } = {}) {
-  if (trustedProxies.length) app.set('trust proxy', trustedProxies);
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,100}$/;
+
+export function requestId() {
+  return (request, response, next) => {
+    const inbound = request.get('x-request-id');
+    request.id = inbound && REQUEST_ID_PATTERN.test(inbound) ? inbound : randomUUID();
+    response.setHeader('x-request-id', request.id);
+    next();
+  };
+}
+
+export function securityHeaders({ hsts = false } = {}) {
+  return (_request, response, next) => {
+    response.setHeader('x-content-type-options', 'nosniff');
+    response.setHeader('x-frame-options', 'DENY');
+    response.setHeader('referrer-policy', 'no-referrer');
+    response.setHeader('cross-origin-opener-policy', 'same-origin');
+    response.setHeader('cross-origin-resource-policy', 'same-site');
+    response.setHeader('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    response.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    if (hsts) response.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains');
+    next();
+  };
+}
+
+export function noStore() {
+  return (_request, response, next) => {
+    response.setHeader('cache-control', 'no-store');
+    next();
+  };
+}
+
+export function cors({ allowedOrigins = [] } = {}) {
+  const allowed = new Set(allowedOrigins);
+  return (request, response, next) => {
+    const origin = request.get('origin');
+    if (!origin || !allowed.has(origin)) {
+      if (request.method === 'OPTIONS' && origin) return response.status(403).end();
+      return next();
+    }
+    response.setHeader('access-control-allow-origin', origin);
+    response.setHeader('access-control-allow-credentials', 'true');
+    response.setHeader('vary', 'Origin');
+    if (request.method === 'OPTIONS') {
+      response.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE');
+      response.setHeader('access-control-allow-headers', 'content-type,x-csrf-token,x-request-id,authorization');
+      response.setHeader('access-control-max-age', '600');
+      return response.status(204).end();
+    }
+    response.setHeader('access-control-expose-headers', 'x-request-id');
+    return next();
+  };
+}
+
+export function accessLog(logger) {
+  return (request, response, next) => {
+    const started = process.hrtime.bigint();
+    response.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+      const level = response.statusCode >= 500 ? 'error' : response.statusCode >= 400 ? 'warn' : 'debug';
+      logger[level]('http_request', {
+        requestId: request.id,
+        method: request.method,
+        path: request.originalUrl.split('?')[0],
+        status: response.statusCode,
+        durationMs: Math.round(durationMs),
+      });
+    });
+    next();
+  };
+}
+
+export function applyHttpSecurity(app, { allowedOrigins = [], trustedProxies = [], trustProxyHops = 0 } = {}) {
+  if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
+  else if (trustedProxies.length) app.set('trust proxy', trustedProxies);
   app.use(helmet({
     contentSecurityPolicy: {
-      directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'"], frameAncestors: ["'none'"], objectSrc: ["'none'"], baseUri: ["'self'"] },
+      directives: {
+        defaultSrc: ["'none'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'https:', 'data:', 'blob:'], fontSrc: ["'self'"], connectSrc: ["'self'"],
+        frameAncestors: ["'none'"], objectSrc: ["'none'"], baseUri: ["'self'"], formAction: ["'self'"],
+        upgradeInsecureRequests: [],
+      },
     },
     frameguard: { action: 'deny' },
     strictTransportSecurity: { maxAge: 31536000, includeSubDomains: true },
     referrerPolicy: { policy: 'no-referrer' },
   }));
   app.use((request, response, next) => {
-    request.correlationId = randomUUID();
+    request.correlationId = request.id ?? randomUUID();
     response.set('X-Correlation-ID', request.correlationId);
+    response.set('X-Request-ID', request.correlationId);
     response.set('Cache-Control', 'no-store');
     const sendJson = response.json;
     response.json = function (body) {
       if (this.statusCode >= 400 && body && typeof body === 'object' && !Array.isArray(body)) {
         body = { ...body, correlationId: request.correlationId };
         if (this.statusCode >= 500 && body.error) {
-          body.error = { code: body.error.code ?? 'INTERNAL_ERROR', message: 'The request could not be completed.' };
+          body.error = {
+            code: body.error.code ?? 'INTERNAL_ERROR',
+            message: 'The request could not be completed.',
+            ...(body.error.requestId ? { requestId: body.error.requestId } : {}),
+          };
         }
       }
       return sendJson.call(this, body);
@@ -32,12 +115,12 @@ export function applyHttpSecurity(app, { allowedOrigins = [], trustedProxies = [
     }
     return next();
   });
-  app.use(cors({
+  app.use(corsMiddleware({
     origin(origin, callback) { callback(null, Boolean(origin && allowedOrigins.includes(origin))); },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Requested-With'],
-    exposedHeaders: ['X-Correlation-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Request-Id', 'X-Requested-With'],
+    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After'],
   }));
 }
 
@@ -45,5 +128,5 @@ export function logRequestFailure(logger, request, error, status) {
   const category = error instanceof SyntaxError ? 'invalid_json' : error.type === 'entity.too.large' ? 'payload_limit' : 'internal_failure';
   const databaseCode = typeof error.code === 'string' && /^[0-9]{2}[A-Z0-9]{3}$/.test(error.code) ? error.code : undefined;
   const route = typeof request.route?.path === 'string' ? request.route.path : 'middleware';
-  logger.error('API request failed.', { correlationId: request.correlationId, status, category, databaseCode, route });
+  logger.error('API request failed.', { correlationId: request.correlationId, requestId: request.id, status, category, databaseCode, route });
 }

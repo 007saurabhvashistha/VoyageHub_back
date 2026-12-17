@@ -72,7 +72,7 @@ function createMemoryStorage() {
   };
 }
 
-async function startMarketplaceApp(context, { crmItineraryCreate, marketplaceReadRateLimit } = {}) {
+async function startMarketplaceApp(context, { crmItineraryCreate, marketplaceReadRateLimit, trustedProxies = config.http.trustedProxies } = {}) {
   const database = new PGlite();
   await database.waitReady;
   const pool = new EmbeddedPostgresPool(database);
@@ -86,7 +86,7 @@ async function startMarketplaceApp(context, { crmItineraryCreate, marketplaceRea
       return [{ date: '2026-10-05', base: query.get('base'), quote: query.get('quotes'), rate: query.get('base') === 'USD' ? 83 : 90 }];
     },
   });
-  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit }).listen(0, '127.0.0.1');
+  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit, trustedProxies }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   testPools.set(baseUrl, pool);
@@ -110,10 +110,10 @@ async function seedCleanDocuments(pool, organizationId, businessType, countryCod
   }
 }
 
-async function register(baseUrl, { name, organization, email, role, countryCode, coverage, propertyCity, documents = true }) {
+async function register(baseUrl, { name, organization, email, role, countryCode, coverage, propertyCity, documents = true, headers = {} }) {
   const response = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({
       full_name: name,
       organization_name: organization,
@@ -1192,7 +1192,7 @@ async function approveSellers(baseUrl, admin, sellers) {
 }
 
 test('destination master data drives search, hierarchical matching and admin management', async (context) => {
-  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const { pool, baseUrl } = await startMarketplaceApp(context, { trustedProxies: ['127.0.0.1'] });
   const admin = await register(baseUrl, { name: 'Places Admin', organization: 'Places Ops', email: 'places-admin@example.test', role: 'agency', countryCode: 'IN' });
   await promoteTestAdmin(pool, admin);
 
@@ -1210,12 +1210,12 @@ test('destination master data drives search, hierarchical matching and admin man
   assert.equal((await api(baseUrl, '/v1/admin/destinations', admin, { method: 'POST', body: { kind: 'city', name: 'Fes', country_code: 'MA', parent_id: kansai.body.destination.id } })).response.status, 400);
   assert.equal((await fetch(`${baseUrl}/v1/reference-data/destinations?q=heijo`).then((response) => response.json())).destinations[0].name, 'Nara');
 
-  const badSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Bad Hotel', organization_name: 'Bad Hotel', email: 'bad-hotel@example.test', country_code: 'JP', business_type: 'hotelier', property_destination_id: destinationIds.jp, password: testPassword }) });
+  const badSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.2' }, body: JSON.stringify({ full_name: 'Bad Hotel', organization_name: 'Bad Hotel', email: 'bad-hotel@example.test', country_code: 'JP', business_type: 'hotelier', property_destination_id: destinationIds.jp, password: testPassword }) });
   assert.equal(badSignup.status, 400);
 
   const agency = await register(baseUrl, { name: 'Places Agency', organization: 'Places Agency', email: 'places-agency@example.test', role: 'agency', countryCode: 'IN' });
   const countryDmc = await register(baseUrl, { name: 'Japan DMC', organization: 'All Japan DMC', email: 'places-jp@example.test', role: 'dmc', countryCode: 'JP', coverage: 'jp' });
-  const regionDmc = await register(baseUrl, { name: 'Kansai DMC', organization: 'Kansai Specialists', email: 'places-kansai@example.test', role: 'dmc', countryCode: 'JP' }).catch(() => null);
+  const regionDmc = await register(baseUrl, { name: 'Kansai DMC', organization: 'Kansai Specialists', email: 'places-kansai@example.test', role: 'dmc', countryCode: 'JP', headers: { 'x-forwarded-for': '192.0.2.1' } }).catch(() => null);
   assert.equal(regionDmc, null, 'registration requires at least one coverage destination');
   const kansaiSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Kansai DMC', organization_name: 'Kansai Specialists', email: 'places-kansai@example.test', country_code: 'JP', business_type: 'dmc', coverage_destination_ids: [kansai.body.destination.id], password: testPassword }) });
   assert.equal(kansaiSignup.status, 201);

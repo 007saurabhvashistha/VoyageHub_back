@@ -2,8 +2,12 @@ import { z } from 'zod';
 import { resolveEmailTokenEncryptionKey } from '../utils/emailActionTokens.js';
 
 const publicOrigin = z.url().refine((value) => {
-  const url = new URL(value);
-  return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
+  } catch {
+    return false;
+  }
 });
 const encryptionKey = z.string().refine((value) => {
   const key = resolveEmailTokenEncryptionKey(value);

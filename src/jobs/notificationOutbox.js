@@ -135,8 +135,8 @@ export function startNotificationOutboxWorker(pool, {
     active = true;
     try {
       await processNotificationOutbox(pool, { deliver });
-    } catch {
-      logger.error('Notification outbox processing failed.');
+    } catch (error) {
+      logger.error('Notification outbox processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

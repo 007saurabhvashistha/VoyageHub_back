@@ -20,11 +20,13 @@ test('versioned liveness endpoint reports the API as available', async (context)
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(response.headers.get('x-frame-options'), 'DENY');
   assert.match(response.headers.get('strict-transport-security'), /max-age=31536000/);
+  assert.match(response.headers.get('content-security-policy'), /default-src 'none'/);
   assert.match(response.headers.get('content-security-policy'), /script-src 'self'/);
-  assert.deepEqual(await response.json(), {
-    status: 'ok',
-    service: 'voyagehub-api',
-  });
+  const body = await response.json();
+  assert.equal(body.status, 'ok');
+  assert.equal(body.service, 'voyagehub-api');
+  assert.equal(Number.isInteger(body.uptimeSeconds), true);
+  assert.match(response.headers.get('x-request-id'), /^[0-9a-f-]{36}$/);
 });
 
 test('unknown routes return a stable JSON error envelope', async (context) => {
@@ -117,7 +119,11 @@ test('unexpected and parser errors return correlation IDs without leaking diagno
   const body = await failed.json();
   assert.equal(body.correlationId, failed.headers.get('x-correlation-id'));
   assert.notEqual(body.correlationId, privateValue);
-  assert.deepEqual(body.error, { code: 'INTERNAL_ERROR', message: 'The request could not be completed.' });
+  assert.deepEqual(body.error, {
+    code: 'INTERNAL_ERROR',
+    message: 'The request could not be completed.',
+    requestId: failed.headers.get('x-request-id'),
+  });
   assert.equal(JSON.stringify(body).includes(privateValue), false);
   assert.equal(logs[0][1].correlationId, body.correlationId);
   assert.equal(JSON.stringify(logs).includes(privateValue), false);

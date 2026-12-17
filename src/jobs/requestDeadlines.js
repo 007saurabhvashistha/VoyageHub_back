@@ -64,8 +64,8 @@ export function startRequestDeadlineWorker(pool, { intervalMs = config.deadlineJ
     active = true;
     try {
       await processRequestDeadlines(pool);
-    } catch {
-      logger.error('Request deadline processing failed.');
+    } catch (error) {
+      logger.error('Request deadline processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }

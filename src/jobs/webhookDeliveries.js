@@ -178,8 +178,8 @@ export function startWebhookDeliveryWorker(pool, {
     active = true;
     try {
       await processWebhookDeliveries(pool, { encryptionKey });
-    } catch {
-      logger.error('Webhook delivery processing failed.');
+    } catch (error) {
+      logger.error('Webhook delivery processing failed.', error?.message ?? error);
     } finally {
       active = false;
     }
