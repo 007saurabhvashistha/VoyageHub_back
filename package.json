@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "node --watch src/server.js",
     "start": "node src/start.js",
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
     "test:deployment": "node --test --test-concurrency=1 test/deployment.test.js test/health.test.js test/privacy.test.js",
     "db:migrate": "node scripts/migrate.js",
     "db:backup": "node scripts/backup-database.js",
