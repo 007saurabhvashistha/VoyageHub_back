@@ -57,6 +57,7 @@ export async function closeOrganization(client, organizationId) {
   for (const member of remaining.rows) await anonymizeUser(client, member.user_id);
   await client.query('DELETE FROM seller_coverage WHERE organization_id = $1', [organizationId]);
   await client.query('DELETE FROM hotel_room_inventory WHERE organization_id = $1', [organizationId]);
+  await client.query('DELETE FROM hotel_blocked_dates WHERE organization_id = $1', [organizationId]);
   await client.query('DELETE FROM webhook_endpoints WHERE organization_id = $1', [organizationId]);
   // A closing agency is the controller of its guest data, so released guest details go with it; voucher files follow in the retention job.
   await client.query(

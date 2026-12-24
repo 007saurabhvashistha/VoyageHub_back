@@ -7,6 +7,7 @@ import { parseWith } from '../../utils/validation.js';
 import { loadOpenNegotiations } from '../../services/offerNegotiations.js';
 import { createHotelRoomHold } from '../../services/hotelRoomHolds.js';
 import { recordOrganizationEvent } from '../../services/organizationAudit.js';
+import { organizationIsActive } from '../../services/organizationLifecycle.js';
 import { fail, notify } from './shared.js';
 import { awardSchema, undoAwardSchema } from './schemas.js';
 import { uuidPattern } from '../../services/marketplaceRequests.js';
@@ -87,17 +88,20 @@ export function registerAwardRoutes(router, { pool }) {
       const winners = [];
       for (const selection of selections) {
         const selected = await client.query(
-            `SELECT f.id, f.seller_organization_id, f.confirmed_trip_version, f.option_label, f.offer_kind,
+            `SELECT f.id, f.seller_organization_id, f.confirmed_trip_version, f.option_label, f.offer_kind, f.validity_until,
               f.hotel_property_id, f.room_type, f.room_count, r.trip_version, r.travel_start_date::text AS travel_start_date,
               r.travel_end_date::text AS travel_end_date, r.room_count AS request_room_count
            FROM offers f JOIN seller_profiles p ON p.organization_id = f.seller_organization_id
            JOIN marketplace_requests r ON r.id = f.request_id
-           WHERE f.id = $1 AND f.request_id = $2 AND f.status IN ('submitted', 'shortlisted') AND p.verification_status = 'approved'`,
+           WHERE f.id = $1 AND f.request_id = $2 AND f.status IN ('submitted', 'shortlisted') AND p.verification_status = 'approved'
+           FOR UPDATE OF f`,
           [selection.offer_id, requestId],
         );
         const offer = selected.rows[0];
         if (!offer) return reject(404, 'OFFER_NOT_AVAILABLE', 'The selected offer is not available for this request.');
         if (offer.confirmed_trip_version < offer.trip_version) return reject(409, 'OFFER_NEEDS_RECONFIRMATION', 'This offer was priced for earlier trip details. Wait for the seller to re-confirm it.');
+        if (new Date(offer.validity_until) <= new Date()) return reject(409, 'OFFER_EXPIRED', 'This offer is no longer valid. Ask the seller to revise it with a new validity date.');
+        if (winners.some((winner) => winner.offer.seller_organization_id === offer.seller_organization_id)) return reject(409, 'ONE_AWARD_PER_SELLER', 'Award at most one offer per seller on a request.');
         const option = selection.offer_option_id ? await client.query('SELECT label, room_type FROM offer_options WHERE id = $1 AND offer_id = $2', [selection.offer_option_id, offer.id]) : null;
         if (option && !option.rowCount) return reject(404, 'OPTION_NOT_AVAILABLE', 'This option is no longer part of the offer. Reload the offers and choose again.');
         winners.push({ id: randomUUID(), offer, optionId: selection.offer_option_id, option: option?.rows[0] ?? null, optionLabel: option ? option.rows[0].label : offer.option_label ?? null });
@@ -194,6 +198,12 @@ export function registerAwardRoutes(router, { pool }) {
       await client.query(
         "UPDATE marketplace_requests SET status = CASE WHEN $2 THEN 'open' ELSE 'closed' END, closed_at = CASE WHEN $2 THEN NULL ELSE COALESCE(closed_at, NOW()) END, updated_at = NOW() WHERE id = $1",
         [requestId, reopened],
+      );
+      // Sellers suspended or closing since the award would have had these offers withdrawn; keep them out of the reopened decision.
+      await client.query(
+        `UPDATE offers f SET status = 'withdrawn', updated_at = NOW() FROM organizations seller
+         WHERE f.request_id = $1 AND f.status IN ('accepted', 'rejected') AND seller.id = f.seller_organization_id AND NOT (${organizationIsActive('seller')})`,
+        [requestId],
       );
       const restored = await client.query(
         "UPDATE offers SET status = 'submitted', outcome_reason = NULL, updated_at = NOW() WHERE request_id = $1 AND status IN ('accepted', 'rejected') RETURNING seller_organization_id",

@@ -20,6 +20,21 @@ export async function createHotelRoomHold(client, {
   const dates = dateRange(startDate, endDate);
   if (!dates.length) return { error: [409, 'HOTEL_DATES_UNAVAILABLE', 'Exact travel dates are required to hold hotel rooms.'] };
 
+  // A stop-sell block (whole property or this room type) on any night means the rooms cannot be held.
+  // Block end_date is inclusive; the stay's endDate is the checkout day and is not a night.
+  const blocked = await client.query(
+    `SELECT start_date::text AS start_date, end_date::text AS end_date
+     FROM hotel_blocked_dates
+     WHERE organization_id = $1 AND (room_type IS NULL OR room_type = $2)
+       AND start_date < $4 AND end_date >= $3
+     ORDER BY start_date LIMIT 1`,
+    [organizationId, roomType, startDate, endDate],
+  );
+  if (blocked.rowCount) {
+    const block = blocked.rows[0];
+    return { error: [409, 'HOTEL_DATES_BLOCKED', `The hotel has blocked sales from ${block.start_date} to ${block.end_date}.`] };
+  }
+
   const inventory = await client.query(
     `SELECT inventory_date::text AS inventory_date, available_rooms
      FROM hotel_room_inventory

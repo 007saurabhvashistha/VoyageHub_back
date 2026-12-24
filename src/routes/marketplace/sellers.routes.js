@@ -10,6 +10,7 @@ import { organizationIsActive } from '../../services/organizationLifecycle.js';
 import { fail } from './shared.js';
 import { sellerSettingsSchema } from './schemas.js';
 import { uuidPattern, validDate } from '../../services/marketplaceRequests.js';
+import { applyBlocksToInventory, listBlockedDates } from '../../services/hotelBlockedDates.js';
 
 // Seller profile/settings, supplier directory and favourites, hotel inventory.
 export function registerSellerRoutes(router, { pool, storage }) {
@@ -221,7 +222,10 @@ export function registerSellerRoutes(router, { pool, storage }) {
          ORDER BY inventory_date, room_type`,
         [request.auth.organization_id, from, to],
       );
-      return response.json({ inventory: result.rows.map((row) => ({ id: row.id, date: row.inventory_date instanceof Date ? row.inventory_date.toISOString().slice(0, 10) : row.inventory_date, roomType: row.room_type, availableRooms: row.available_rooms, nightlyRateMinor: row.nightly_rate_minor, currency: row.currency, updatedAt: row.updated_at })) });
+      const inventory = result.rows.map((row) => ({ id: row.id, date: row.inventory_date instanceof Date ? row.inventory_date.toISOString().slice(0, 10) : row.inventory_date, roomType: row.room_type, availableRooms: row.available_rooms, nightlyRateMinor: row.nightly_rate_minor, currency: row.currency, updatedAt: row.updated_at }));
+      // Blocked (stop-sell) days read as 0 available; configuredRooms keeps the stored count so saving does not overwrite it.
+      const blocks = await listBlockedDates(pool, request.auth.organization_id, from, to);
+      return response.json({ inventory: applyBlocksToInventory(inventory, blocks), blocks });
     } catch (error) {
       return next(error);
     }

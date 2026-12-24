@@ -57,10 +57,16 @@ async function hotelAudience(db, { destinationIds, hotelCategory, excludeOrganiz
        AND ${eligibleSeller('$5')}
        AND located.match_path @> $1::uuid[]
        AND ($4::smallint IS NULL OR hp.star_category IS NULL OR hp.star_category = $4)
+       AND ($6::date IS NULL OR NOT EXISTS (SELECT 1 FROM hotel_blocked_dates whole_block
+             WHERE whole_block.organization_id = seller.id AND whole_block.room_type IS NULL
+               AND whole_block.start_date < COALESCE($7::date, $6::date + 1) AND whole_block.end_date >= $6::date))
        AND ($6::date IS NULL OR NOT EXISTS (SELECT 1 FROM hotel_room_inventory configured WHERE configured.organization_id = seller.id)
          OR (SELECT COUNT(DISTINCT inventory.inventory_date) FROM hotel_room_inventory inventory
              WHERE inventory.organization_id = seller.id AND inventory.inventory_date >= $6::date AND inventory.inventory_date < $7::date
-               AND inventory.available_rooms >= COALESCE($8::smallint, 1)) = ($7::date - $6::date))
+               AND inventory.available_rooms >= COALESCE($8::smallint, 1)
+               AND NOT EXISTS (SELECT 1 FROM hotel_blocked_dates room_block
+                 WHERE room_block.organization_id = seller.id AND inventory.inventory_date BETWEEN room_block.start_date AND room_block.end_date
+                   AND (room_block.room_type IS NULL OR LOWER(room_block.room_type) = LOWER(inventory.room_type)))) = ($7::date - $6::date))
      GROUP BY hp.organization_id`,
     [destinationIds.slice(0, 1), excludeOrganizationId, sellerIds, hotelCategory, audience, travelStartDate, travelEndDate, roomCount],
   );

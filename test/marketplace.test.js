@@ -2337,3 +2337,92 @@ test('agency exports an owned offer option to Aviat CRM with private markup and 
     days: [{ day_number: 1, title: 'Arrival', activities: 'Kyoto / Transfer and check-in.', meals: '' }],
   });
 });
+test('awarding two offers from the same seller is refused with a conflict, not a server error', async (context) => {
+  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const admin = await register(baseUrl, { name: 'Chain Admin', organization: 'Chain Ops', email: 'chain-admin@example.test', role: 'agency', countryCode: 'IN' });
+  await promoteTestAdmin(pool, admin);
+  const agency = await register(baseUrl, { name: 'Chain Agent', organization: 'Chain Agency', email: 'chain-agency@example.test', role: 'agency', countryCode: 'IN' });
+  const hotel = await register(baseUrl, { name: 'Chain Hotel', organization: 'Kyoto Chain Hotels', email: 'chain-hotel@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'Kyoto' });
+  await approveSellers(baseUrl, admin, [hotel]);
+  const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: hotelRequestInput() });
+  const requestId = draft.body.request.id;
+  await api(baseUrl, `/v1/marketplace/requests/${requestId}/publish`, agency, { method: 'POST', body: {} });
+  const [firstProperty] = (await pool.query('SELECT id, destination_id FROM hotel_properties WHERE organization_id = $1', [hotel.session.organization.id])).rows;
+  const secondPropertyId = randomUUID();
+  await pool.query("INSERT INTO hotel_properties (id, organization_id, name, destination_id, verification_status) VALUES ($1, $2, 'Kyoto Chain Annex', $3, 'approved')", [secondPropertyId, hotel.session.organization.id, firstProperty.destination_id]);
+  await pool.query('UPDATE request_targets SET matching_property_ids = $3::uuid[] WHERE request_id = $1 AND seller_organization_id = $2', [requestId, hotel.session.organization.id, [firstProperty.id, secondPropertyId]]);
+  const submit = async (propertyId) => (await api(baseUrl, `/v1/marketplace/requests/${requestId}/offers`, hotel, { method: 'POST', body: { rate_per_night_minor: 18000, room_type: 'Twin', currency: 'JPY', validity_until: new Date(Date.now() + 5 * 86400000).toISOString(), hotel_property_id: propertyId } })).body.offer;
+  const first = await submit(firstProperty.id);
+  const second = await submit(secondPropertyId);
+  assert.ok(first?.id && second?.id);
+
+  const award = await api(baseUrl, `/v1/marketplace/requests/${requestId}/award`, agency, { method: 'POST', body: { selections: [{ offer_id: first.id }, { offer_id: second.id }] } });
+  assert.equal(award.response.status, 409);
+  assert.equal(award.body.error.code, 'ONE_AWARD_PER_SELLER');
+  assert.equal((await pool.query('SELECT status FROM marketplace_requests WHERE id = $1', [requestId])).rows[0].status, 'open');
+});
+
+test('undoing an award does not reactivate offers of a seller suspended in the meantime', async (context) => {
+  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const admin = await register(baseUrl, { name: 'Undo Admin', organization: 'Undo Ops', email: 'undo-admin@example.test', role: 'agency', countryCode: 'IN' });
+  await promoteTestAdmin(pool, admin);
+  const agency = await register(baseUrl, { name: 'Undo Agent', organization: 'Undo Agency', email: 'undo-agency@example.test', role: 'agency', countryCode: 'IN' });
+  const winner = await register(baseUrl, { name: 'Undo Winner', organization: 'Kyoto Undo Winner', email: 'undo-winner@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
+  const loser = await register(baseUrl, { name: 'Undo Loser', organization: 'Kyoto Undo Loser', email: 'undo-loser@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
+  await approveSellers(baseUrl, admin, [winner, loser]);
+  const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  const requestId = draft.body.request.id;
+  await api(baseUrl, `/v1/marketplace/requests/${requestId}/publish`, agency, { method: 'POST', body: {} });
+  const submit = async (account, total) => (await api(baseUrl, `/v1/marketplace/requests/${requestId}/offers`, account, { method: 'POST', body: { total_minor: total, currency: 'INR', validity_until: new Date(Date.now() + 5 * 86400000).toISOString() } })).body.offer;
+  const winnerOffer = await submit(winner, 120000);
+  const loserOffer = await submit(loser, 110000);
+  assert.equal((await api(baseUrl, `/v1/marketplace/requests/${requestId}/award`, agency, { method: 'POST', body: { offer_id: winnerOffer.id } })).response.status, 201);
+  assert.equal((await api(baseUrl, `/v1/admin/organizations/${loser.session.organization.id}/suspend`, admin, { method: 'POST', body: { reason: 'Repeated off-platform payment requests.' } })).response.status, 200);
+
+  const undone = await api(baseUrl, `/v1/marketplace/requests/${requestId}/award/undo`, agency, { method: 'POST', body: {} });
+  assert.equal(undone.response.status, 200);
+  assert.equal((await pool.query('SELECT status FROM offers WHERE id = $1', [loserOffer.id])).rows[0].status, 'withdrawn');
+  const reaward = await api(baseUrl, `/v1/marketplace/requests/${requestId}/award`, agency, { method: 'POST', body: { offer_id: loserOffer.id } });
+  assert.equal(reaward.body.error?.code, 'OFFER_NOT_AVAILABLE');
+});
+
+test('an offer past its validity cannot be awarded', async (context) => {
+  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const admin = await register(baseUrl, { name: 'Expiry Admin', organization: 'Expiry Ops', email: 'expiry-admin@example.test', role: 'agency', countryCode: 'IN' });
+  await promoteTestAdmin(pool, admin);
+  const agency = await register(baseUrl, { name: 'Expiry Agent', organization: 'Expiry Agency', email: 'expiry-agency@example.test', role: 'agency', countryCode: 'IN' });
+  const dmc = await register(baseUrl, { name: 'Expiry DMC', organization: 'Kyoto Expiry DMC', email: 'expiry-dmc@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
+  await approveSellers(baseUrl, admin, [dmc]);
+  const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  const requestId = draft.body.request.id;
+  await api(baseUrl, `/v1/marketplace/requests/${requestId}/publish`, agency, { method: 'POST', body: {} });
+  const offer = (await api(baseUrl, `/v1/marketplace/requests/${requestId}/offers`, dmc, { method: 'POST', body: { total_minor: 120000, currency: 'INR', validity_until: new Date(Date.now() + 5 * 86400000).toISOString() } })).body.offer;
+  await pool.query("UPDATE offers SET validity_until = NOW() - INTERVAL '1 hour' WHERE id = $1", [offer.id]);
+
+  const award = await api(baseUrl, `/v1/marketplace/requests/${requestId}/award`, agency, { method: 'POST', body: { offer_id: offer.id } });
+  assert.equal(award.response.status, 409);
+  assert.equal(award.body.error.code, 'OFFER_EXPIRED');
+  assert.equal((await pool.query('SELECT status FROM offers WHERE id = $1', [offer.id])).rows[0].status, 'submitted');
+});
+
+test('a nights-only amendment cannot contradict the exact travel dates of a booking', async (context) => {
+  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const admin = await register(baseUrl, { name: 'Nights Admin', organization: 'Nights Ops', email: 'nights-admin@example.test', role: 'agency', countryCode: 'IN' });
+  await promoteTestAdmin(pool, admin);
+  const agency = await register(baseUrl, { name: 'Nights Agent', organization: 'Nights Agency', email: 'nights-agency@example.test', role: 'agency', countryCode: 'IN' });
+  const dmc = await register(baseUrl, { name: 'Nights DMC', organization: 'Kyoto Nights DMC', email: 'nights-dmc@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
+  await approveSellers(baseUrl, admin, [dmc]);
+  const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  const requestId = draft.body.request.id;
+  await api(baseUrl, `/v1/marketplace/requests/${requestId}/publish`, agency, { method: 'POST', body: {} });
+  const offer = (await api(baseUrl, `/v1/marketplace/requests/${requestId}/offers`, dmc, { method: 'POST', body: { total_minor: 120000, currency: 'INR', validity_until: new Date(Date.now() + 5 * 86400000).toISOString() } })).body.offer;
+  const awardId = (await api(baseUrl, `/v1/marketplace/requests/${requestId}/award`, agency, { method: 'POST', body: { offer_id: offer.id } })).body.award.id;
+  const details = { guests: [{ full_name: 'Asha Rao', traveller_type: 'adult', nationality: 'IN' }, { full_name: 'Vikram Rao', traveller_type: 'adult', nationality: 'IN' }], lead_guest_index: 0, arrival_date: '2027-04-14', departure_date: '2027-04-21' };
+  assert.equal((await api(baseUrl, `/v1/bookings/${awardId}/confirm`, agency, { method: 'POST', body: details })).response.status, 201);
+
+  const nightsOnly = await api(baseUrl, `/v1/bookings/${awardId}/changes`, agency, { method: 'POST', body: { change_type: 'amendment', message: 'Please add one more night.', proposed_changes: { nights: 8 } } });
+  assert.equal(nightsOnly.response.status, 400);
+  assert.equal(nightsOnly.body.error.code, 'VALIDATION_ERROR');
+  const roomsOnly = await api(baseUrl, `/v1/bookings/${awardId}/changes`, agency, { method: 'POST', body: { change_type: 'amendment', message: 'Please add a second room.', proposed_changes: { room_count: 2 } } });
+  assert.equal(roomsOnly.response.status, 201);
+});

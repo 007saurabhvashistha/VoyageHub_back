@@ -13,6 +13,7 @@ import { registerOfferRoutes } from './marketplace/offers.routes.js';
 import { registerNegotiationRoutes } from './marketplace/negotiations.routes.js';
 import { registerAwardRoutes } from './marketplace/awards.routes.js';
 import { registerReportRoutes } from './marketplace/reports.routes.js';
+import { registerHotelBlockedDateRoutes } from './marketplace/hotelBlockedDates.routes.js';
 
 export function createMarketplaceRouter({ pool, storage = null, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = createAviatCrmItinerary, marketplaceReadRateLimit = config.rateLimits.marketplaceRead }) {
   const router = Router();
@@ -38,6 +39,7 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
   registerNegotiationRoutes(router, deps);
   registerAwardRoutes(router, deps);
   registerReportRoutes(router, deps);
+  registerHotelBlockedDateRoutes(router, deps);
 
   return router;
 }

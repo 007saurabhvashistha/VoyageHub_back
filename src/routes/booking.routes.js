@@ -272,6 +272,10 @@ export function createBookingRouter({ pool, storage = null, guestDataEncryptionK
         const pending = await client.query("SELECT 1 FROM booking_change_requests WHERE award_id = $1 AND status = 'pending'", [awardId]);
         if (pending.rowCount) return { error: [409, 'CHANGE_ALREADY_PENDING', 'Wait for the other party to answer the current booking request.'] };
         const change = input.data;
+        // With exact dates, nights follow from the dates; a nights-only change would leave the booking contradicting itself.
+        if (booking.travel_start_date && change.proposed_changes.nights != null && change.proposed_changes.travel_start_date == null) {
+          return { error: [400, 'VALIDATION_ERROR', 'This booking has exact travel dates. Propose new dates together with the number of nights.'] };
+        }
         const created = await client.query(
           `INSERT INTO booking_change_requests (id, award_id, initiated_by_organization_id, initiated_by_user_id, change_type, proposed_changes, message)
            VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
