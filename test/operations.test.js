@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { readdir, readFile } from 'node:fs/promises';
@@ -12,7 +12,7 @@ import { createApp } from '../src/app.js';
 import { config } from '../src/config/index.js';
 import { EmbeddedPostgresPool } from '../src/db/embeddedPool.js';
 import { processWebhookDeliveries, processWebhookDeliveryRetention } from '../src/jobs/webhookDeliveries.js';
-import { captureManifest, compareManifests, pgEnvironment, sameDatabase } from '../src/services/databaseBackup.js';
+import { captureManifest, compareManifests, pgEnvironment, runPgTool, sameDatabase } from '../src/services/databaseBackup.js';
 import { createTotpEnrollment } from '../src/services/totp.js';
 import { webhookUrlProblem } from '../src/services/webhooks.js';
 import { groupTypes, requirementTypes, serviceTypes } from '../src/config/referenceData.js';
@@ -20,9 +20,10 @@ import { groupTypes, requirementTypes, serviceTypes } from '../src/config/refere
 const migrationDirectory = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const migrations = await Promise.all((await readdir(migrationDirectory)).filter((name) => name.endsWith('.sql')).sort()
   .map((name) => readFile(`${migrationDirectory}${name}`, 'utf8')));
-const webhookKey = Buffer.alloc(32, 41);
-const mfaKey = Buffer.alloc(32, 43);
-const tokenKey = Buffer.alloc(32, 47);
+const webhookKey = randomBytes(32);
+const mfaKey = randomBytes(32);
+const tokenKey = randomBytes(32);
+const testPassword = randomUUID();
 
 async function migratedDatabase() {
   const database = new PGlite();
@@ -63,7 +64,7 @@ async function registerAgency(baseUrl, pool, email) {
   const created = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ full_name: 'Webhook Owner', organization_name: `Agency ${email}`, email, country_code: 'IN', business_type: 'agency', password: 'operations-test-password' }),
+    body: JSON.stringify({ full_name: 'Webhook Owner', organization_name: `Agency ${email}`, email, country_code: 'IN', business_type: 'agency', password: testPassword }),
   });
   assert.equal(created.status, 201);
   const account = await created.json();
@@ -71,7 +72,7 @@ async function registerAgency(baseUrl, pool, email) {
   const login = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'operations-test-password', business_type: 'agency' }),
+    body: JSON.stringify({ email, password: testPassword, business_type: 'agency' }),
   });
   assert.equal(login.status, 200);
   const session = await login.json();
@@ -96,10 +97,29 @@ async function notify(pool, organizationId, eventType, data = {}) {
 const fastSettings = { ...config.webhooks, retryBaseMs: 1000, retryMaxMs: 1000 };
 const later = (minutes) => () => new Date(Date.now() + minutes * 60000);
 
+test('database tool failures do not expose connection input or subprocess diagnostics', async () => {
+  const credential = randomUUID();
+  assert.throws(() => pgEnvironment(`invalid ${credential}`), (error) => {
+    assert.equal(error.input, undefined);
+    assert.equal(String(error).includes(credential), false);
+    return true;
+  });
+  await assert.rejects(runPgTool(process.execPath, ['-e', `console.error(${JSON.stringify(credential)}); process.exit(1);`], {
+    connectionString: 'postgresql://localhost/audit',
+  }), (error) => {
+    assert.match(error.message, /exited with code 1/);
+    assert.equal(String(error).includes(credential), false);
+    return true;
+  });
+});
+
 test('webhook URLs must be https without credentials unless insecure URLs are allowed', () => {
+  const credentialUrl = new URL('https://crm.example.com/hooks');
+  credentialUrl.username = randomUUID();
+  credentialUrl.password = randomUUID();
   assert.equal(webhookUrlProblem('https://crm.example.com/hooks'), null);
   assert.match(webhookUrlProblem('http://crm.example.com/hooks'), /https/);
-  assert.match(webhookUrlProblem('https://user:pass@crm.example.com/hooks'), /credentials/);
+  assert.match(webhookUrlProblem(credentialUrl.href), /credentials/);
   assert.match(webhookUrlProblem('not a url'), /full URL/);
   assert.equal(webhookUrlProblem('http://127.0.0.1:9000/hooks', { allowInsecureUrls: true }), null);
 });
@@ -146,7 +166,7 @@ test('signed webhooks are delivered, verified, rotated, retried, disabled and re
   assert.equal(verified.data.requestCode, 'LX-1001');
   assert.equal(verified.data.organizationId, agency.organizationId);
   assert.match(delivery.headers['webhook-id'], /^msg_[0-9a-f]{32}$/);
-  assert.throws(() => new Webhook(`whsec_${Buffer.alloc(32, 1).toString('base64')}`).verify(delivery.body, delivery.headers));
+  assert.throws(() => new Webhook(`whsec_${randomBytes(32).toString('base64')}`).verify(delivery.body, delivery.headers));
   assert.throws(() => new Webhook(firstSecret).verify(delivery.body.replace('LX-1001', 'LX-9999'), delivery.headers));
 
   const rotated = await api(baseUrl, agency, `/v1/webhooks/endpoints/${endpointId}/rotate-secret`, { method: 'POST' });
@@ -182,6 +202,8 @@ test('signed webhooks are delivered, verified, rotated, retried, disabled and re
   assert.deepEqual(endpointRow, { status: 'disabled', disabled_reason: 'failing' });
   const disabledNotice = await pool.query("SELECT 1 FROM notifications WHERE organization_id = $1 AND event_type = 'webhook_endpoint_disabled'", [agency.organizationId]);
   assert.equal(disabledNotice.rowCount, 1);
+  const disabledMessage = await pool.query("SELECT message FROM notifications WHERE organization_id = $1 AND event_type = 'webhook_endpoint_disabled'", [agency.organizationId]);
+  assert.equal(disabledMessage.rows[0].message.includes(receiver.url), false);
   await notify(pool, agency.organizationId, 'offer_submitted', { offerId: 'offer-4' });
   assert.equal((await pool.query("SELECT 1 FROM webhook_deliveries WHERE payload->'data'->>'offerId' = 'offer-4'")).rowCount, 0, 'disabled endpoints receive nothing');
 
@@ -449,19 +471,21 @@ test('a database dump restores into an empty database that matches its manifest,
 });
 
 test('backup tooling keeps passwords out of arguments and refuses to restore over production', () => {
-  const env = pgEnvironment('postgresql://lx_user:p%40ss@ep-cool-1234-pooler.ap-southeast-1.aws.neon.tech/lead_exchange?sslmode=require&channel_binding=require');
-  assert.equal(env.PGPASSWORD, 'p@ss');
+  const password = `${randomUUID()}@`;
+  const connection = new URL('postgresql://database-pooler.example.test/lead_exchange?sslmode=require&channel_binding=require');
+  connection.username = randomUUID();
+  connection.password = password;
+  const direct = new URL(connection);
+  direct.hostname = 'database.example.test';
+  const scratch = new URL(connection);
+  scratch.hostname = 'scratch.example.test';
+  const env = pgEnvironment(connection.href);
+  assert.equal(env.PGPASSWORD, password);
   assert.equal(env.PGSSLMODE, 'require');
   assert.equal(env.PGCHANNELBINDING, 'require');
   assert.equal(env.PGDATABASE, 'lead_exchange');
-  assert.equal(sameDatabase(
-    'postgresql://a:b@ep-cool-1234-pooler.ap-southeast-1.aws.neon.tech/lead_exchange',
-    'postgresql://a:b@ep-cool-1234.ap-southeast-1.aws.neon.tech/lead_exchange',
-  ), true);
-  assert.equal(sameDatabase(
-    'postgresql://a:b@ep-cool-1234.ap-southeast-1.aws.neon.tech/lead_exchange',
-    'postgresql://a:b@ep-drill-5678.ap-southeast-1.aws.neon.tech/lead_exchange',
-  ), false);
+  assert.equal(sameDatabase(connection.href, direct.href), true);
+  assert.equal(sameDatabase(direct.href, scratch.href), false);
 });
 
 test('admins see backup and restore-drill freshness', async (context) => {
@@ -483,6 +507,7 @@ test('admins see backup and restore-drill freshness', async (context) => {
     [randomUUID(), randomUUID(), randomUUID()],
   );
   const status = await api(baseUrl, admin, '/v1/admin/operations');
+  assert.equal(status.body.recentRuns.find((run) => run.status === 'failed').details.error, 'Operation failed. Check server configuration and the operations runbook.');
   const byKind = Object.fromEntries(status.body.checks.map((check) => [check.kind, check]));
   assert.equal(byKind.database_backup.overdue, false);
   assert.equal(byKind.restore_drill.overdue, true);

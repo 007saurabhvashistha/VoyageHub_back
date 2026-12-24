@@ -40,8 +40,8 @@ async function downloadFromStorage(key) {
 }
 
 const startedAt = new Date();
-const target = new pg.Client({ connectionString: targetUrl });
 const details = { target: describeDatabase(targetUrl) };
+const target = new pg.Client({ connectionString: targetUrl });
 let status = 'failed';
 
 try {
@@ -72,8 +72,8 @@ try {
   Object.assign(details, { tablesChecked: comparison.tablesChecked, rowsChecked: comparison.rowsChecked, problems: comparison.problems.slice(0, 50) });
   if (!comparison.ok) throw new Error(`Restored copy does not match the backup manifest (${comparison.problems.length} problem(s)).`);
   status = 'succeeded';
-} catch (error) {
-  details.error = error.message.slice(0, 500);
+} catch {
+  details.error = 'Restore drill failed. Check the backup manifest, scratch database, storage access and server configuration.';
 } finally {
   await target.end().catch(() => {});
 }

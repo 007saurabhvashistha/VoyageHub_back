@@ -17,6 +17,7 @@ import { createConsoleEmailDelivery } from './services/consoleEmailDelivery.js';
 import { createStorage } from './services/storage/index.js';
 import { createMalwareScanner } from './services/malwareScanner.js';
 import { resolveEmailTokenEncryptionKey } from './utils/emailActionTokens.js';
+import { validateDeployment } from './config/deployment.js';
 import { logger } from './utils/logger.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10000;
@@ -35,7 +36,9 @@ function createEmailDelivery({ pool, tokenEncryptionKey }) {
   return createResendEmailDelivery({ pool, tokenEncryptionKey });
 }
 
-const port = Number(process.env.PORT ?? 4000);
+process.env.NODE_ENV ??= 'production';
+validateDeployment();
+const port = config.port;
 const database = await createDatabase();
 const { pool } = database;
 
@@ -49,17 +52,25 @@ const mfaEncryptionKey = resolveEmailTokenEncryptionKey(process.env.MFA_ENCRYPTI
 const guestDataEncryptionKey = resolveEmailTokenEncryptionKey(process.env.GUEST_DATA_ENCRYPTION_KEY || null);
 const webhookEncryptionKey = resolveEmailTokenEncryptionKey(process.env.WEBHOOK_SECRET_ENCRYPTION_KEY || null);
 const emailDelivery = createEmailDelivery({ pool, tokenEncryptionKey });
+if (process.env.NODE_ENV === 'production' && !emailDelivery) {
+  await database.close();
+  throw new Error('Production email delivery configuration is invalid.');
+}
 const storage = createStorage();
 const malwareScanner = createMalwareScanner();
+const allowedOrigins = [...new Set([...config.http.allowedOrigins, ...(process.env.APP_BASE_URL ? [new URL(process.env.APP_BASE_URL).origin] : [])])];
 const app = createApp({
   pool,
+  cookieName: config.cookieName,
   emailDelivery,
   tokenEncryptionKey,
   mfaEncryptionKey,
   storage,
   guestDataEncryptionKey,
   webhookEncryptionKey,
-  corsAllowedOrigins: config.http.corsAllowedOrigins,
+  allowedOrigins,
+  trustedProxies: config.http.trustedProxies,
+  corsAllowedOrigins: allowedOrigins,
   trustProxyHops: config.http.trustProxyHops,
   logger,
   logRequests: true,
@@ -88,7 +99,7 @@ const server = app.listen(port, '0.0.0.0', () => {
     malwareScanning: malwareScanner ? malwareScanner.provider : 'not configured (uploads stay unreadable)',
     guestDataEncryption: guestDataEncryptionKey ? 'configured' : 'not configured (booking confirmation disabled)',
     webhookSigning: webhookEncryptionKey ? 'configured' : 'not configured (webhook endpoints disabled)',
-    corsOrigins: config.http.corsAllowedOrigins.length ? config.http.corsAllowedOrigins : 'same-origin proxy only',
+    corsOrigins: allowedOrigins.length ? allowedOrigins : 'same-origin proxy only',
   });
 });
 server.on('error', (error) => {

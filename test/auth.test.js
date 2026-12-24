@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -15,8 +16,8 @@ const migrations = await Promise.all(migrationNames.map(async (name) => {
   const migrationUrl = new URL(`../db/migrations/${name}`, import.meta.url);
   return readFile(fileURLToPath(migrationUrl), 'utf8');
 }));
-const tokenEncryptionKey = Buffer.alloc(32, 17);
-const mfaEncryptionKey = Buffer.alloc(32, 23);
+const tokenEncryptionKey = randomBytes(32);
+const mfaEncryptionKey = randomBytes(32);
 
 async function startIdentityApp(context, { emailVerificationRequired = true, testTokenKey = tokenEncryptionKey } = {}) {
   const database = new PGlite();
@@ -63,7 +64,7 @@ const registration = {
   email: 'MAYA@EXAMPLE.TEST',
   country_code: 'IN',
   business_type: 'agency',
-  password: 'correct-horse-2026',
+  password: randomUUID(),
 };
 
 test('email verification is required by default and can be disabled by configuration', () => {
@@ -202,6 +203,17 @@ test('session inventory is private and sign out everywhere revokes all of the us
   assert.equal((await signOutEverywhere.json()).revokedSessions, 1);
   assert.match(signOutEverywhere.headers.get('set-cookie'), /Expires=Thu, 01 Jan 1970/i);
   assert.equal((await fetch(`${baseUrl}/v1/auth/me`, { headers: { cookie: current.cookie } })).status, 401);
+  const sessionAudit = await pool.query(
+    `SELECT e.action, e.details FROM organization_audit_events e JOIN users u ON u.id = e.target_user_id
+     WHERE u.email = $1 AND e.action LIKE 'session.%' ORDER BY e.created_at`,
+    [registration.email.toLowerCase()],
+  );
+  assert.deepEqual(sessionAudit.rows.map((row) => row.action), ['session.revoked', 'session.signed_out_everywhere']);
+  assert.equal(sessionAudit.rows[0].details.sessionId, otherSession.id);
+  assert.equal(sessionAudit.rows[1].details.revokedSessions, 1);
+  assert.ok(!JSON.stringify(sessionAudit.rows).includes(current.cookie.split('=')[1]));
+  const foreignAudit = await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events e JOIN users u ON u.id = e.target_user_id WHERE u.email = 'other@example.test'");
+  assert.equal(foreignAudit.rows[0].count, 0);
 });
 
 test('login does not authenticate an account under a different business type', async (context) => {
@@ -248,6 +260,7 @@ test('verification resend is enumeration-safe and tokens are single-use', async 
 });
 
 test('password recovery is enumeration-safe, single-use and revokes every existing session', async (context) => {
+  const newPasswordValue = randomUUID();
   const { pool, baseUrl } = await startIdentityApp(context);
   const account = await registerAndVerify(baseUrl, pool);
   const login = await fetch(`${baseUrl}/v1/auth/login`, {
@@ -268,7 +281,7 @@ test('password recovery is enumeration-safe, single-use and revokes every existi
   const token = decryptEmailActionToken(stored.rows[0].token_ciphertext, tokenEncryptionKey);
   const reset = await fetch(`${baseUrl}/v1/auth/password-reset/complete`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token, password: 'a-new-correct-password' }),
+    body: JSON.stringify({ token, password: newPasswordValue }),
   });
   assert.equal(reset.status, 200);
   assert.equal((await reset.json()).sessionsRevoked, true);
@@ -280,14 +293,19 @@ test('password recovery is enumeration-safe, single-use and revokes every existi
   assert.equal(oldPassword.status, 401);
   const newPassword = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email: registration.email, password: 'a-new-correct-password', business_type: 'agency' }),
+    body: JSON.stringify({ email: registration.email, password: newPasswordValue, business_type: 'agency' }),
   });
   assert.equal(newPassword.status, 200);
   const replay = await fetch(`${baseUrl}/v1/auth/password-reset/complete`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token, password: 'another-correct-password' }),
+    body: JSON.stringify({ token, password: randomUUID() }),
   });
   assert.equal(replay.status, 400);
+  const resetAudit = await pool.query("SELECT action, actor_user_id, details FROM organization_audit_events WHERE target_user_id = $1 AND action = 'password.reset_completed'", [account.user.id]);
+  assert.equal(resetAudit.rowCount, 1);
+  assert.equal(resetAudit.rows[0].actor_user_id, account.user.id);
+  assert.ok(resetAudit.rows[0].details.sessionsRevoked >= 1);
+  assert.ok(!JSON.stringify(resetAudit.rows[0].details).includes(token));
 });
 
 test('platform admins must enroll MFA; TOTP challenges reject replay and recovery codes are single-use', async (context) => {
@@ -383,6 +401,8 @@ test('platform admins must enroll MFA; TOTP challenges reject replay and recover
   assert.equal(reusedRecovery.status, 401);
   const replacementRecovery = await completeChallenge(reusedRecoveryChallenge, rotatedCodes[0]);
   assert.equal(replacementRecovery.status, 200);
+  const mfaAudit = await pool.query("SELECT action FROM organization_audit_events WHERE target_user_id = $1 AND action LIKE 'mfa.%' ORDER BY created_at", [account.user.id]);
+  assert.deepEqual(mfaAudit.rows.map((row) => row.action), ['mfa.enabled', 'mfa.recovery_codes_rotated']);
 });
 
 test('registration can skip email verification when explicitly disabled', async (context) => {

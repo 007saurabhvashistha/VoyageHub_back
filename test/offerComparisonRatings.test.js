@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -12,8 +12,9 @@ import { createDestination } from '../src/services/destinations.js';
 const migrationDirectory = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const migrations = await Promise.all((await readdir(migrationDirectory)).filter((name) => name.endsWith('.sql')).sort()
   .map((name) => readFile(`${migrationDirectory}${name}`, 'utf8')));
-const tokenKey = Buffer.alloc(32, 71);
-const mfaKey = Buffer.alloc(32, 73);
+const tokenKey = randomBytes(32);
+const mfaKey = randomBytes(32);
+const testPassword = randomUUID();
 const pools = new Map();
 
 async function startApp(context) {
@@ -52,7 +53,7 @@ async function registerUser(baseUrl, role, cityId) {
       business_type: role,
       ...(role === 'dmc' ? { coverage_destination_ids: [cityId] } : {}),
       ...(role === 'hotelier' ? { property_destination_id: cityId } : {}),
-      password: 'test-password-123',
+      password: testPassword,
     }),
   });
   assert.equal(response.status, 201);
@@ -65,7 +66,7 @@ async function registerUser(baseUrl, role, cityId) {
   const login = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'test-password-123', business_type: role }),
+    body: JSON.stringify({ email, password: testPassword, business_type: role }),
   });
   assert.equal(login.status, 200);
   const session = await login.json();

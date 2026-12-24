@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -13,8 +13,9 @@ import { createTotpEnrollment } from '../src/services/totp.js';
 const migrationDirectory = fileURLToPath(new URL('../db/migrations/', import.meta.url));
 const migrations = await Promise.all((await readdir(migrationDirectory)).filter((name) => name.endsWith('.sql')).sort()
   .map((name) => readFile(`${migrationDirectory}${name}`, 'utf8')));
-const tokenKey = Buffer.alloc(32, 71);
-const mfaKey = Buffer.alloc(32, 73);
+const tokenKey = randomBytes(32);
+const mfaKey = randomBytes(32);
+const testPassword = randomUUID();
 const pools = new Map();
 
 async function startApp(context) {
@@ -45,7 +46,7 @@ async function registerHotelier(baseUrl, cityId) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       full_name: `Hotelier ${accountCounter}`, organization_name: `Grand Hotel ${accountCounter}`, email, country_code: 'AQ', business_type: 'hotelier',
-      property_destination_id: cityId, password: 'ownership-test-password',
+      property_destination_id: cityId, password: testPassword,
     }),
   });
   assert.equal(response.status, 201);
@@ -56,7 +57,7 @@ async function registerHotelier(baseUrl, cityId) {
   const login = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'ownership-test-password', business_type: 'hotelier' }),
+    body: JSON.stringify({ email, password: testPassword, business_type: 'hotelier' }),
   });
   assert.equal(login.status, 200);
   return { session: await login.json(), cookie: login.headers.get('set-cookie').split(';')[0], organizationId: account.organization.id, userId: account.user.id };

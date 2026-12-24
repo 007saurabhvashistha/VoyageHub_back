@@ -27,6 +27,15 @@ const textList = (pattern, message) => z.string().transform((value) => value.spl
   .pipe(z.array(z.string().regex(pattern, message)));
 
 const envSchema = z.object({
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  SESSION_COOKIE_NAME: z.string().regex(/^[A-Za-z0-9_-]+$/).default('lead_exchange_session'),
+  TRUST_PROXY: z.string().default('').transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
+    .pipe(z.array(z.union([z.ipv4(), z.ipv6(), z.cidrv4(), z.cidrv6()]).refine((value) => !value.endsWith('/0')))),
+  CORS_ALLOWED_ORIGINS: z.string().default('').transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
+    .pipe(z.array(z.url().refine((value) => {
+      const url = new URL(value);
+      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
+    }))).transform((origins) => origins.map((origin) => new URL(origin).origin)),
   EMAIL_VERIFICATION_REQUIRED: z.stringbool().default(true),
   DEFAULT_COUNTRY: z.string().toUpperCase().refine(isCountryCode, 'DEFAULT_COUNTRY must be an ISO 3166-1 alpha-2 code').default('IN'),
   DEFAULT_CURRENCY: z.string().toUpperCase().refine(isCurrencyCode, 'DEFAULT_CURRENCY must be an ISO 4217 code').default('INR'),
@@ -54,13 +63,14 @@ const envSchema = z.object({
   REMINDER_OFFER_EXPIRY_HOURS: positiveInt(48),
   REMINDER_JOB_INTERVAL_SECONDS: positiveInt(300),
   DEADLINE_JOB_INTERVAL_SECONDS: positiveInt(60),
-  AUTH_RATE_LIMIT_WINDOW_MINUTES: positiveInt(15),
-  AUTH_RATE_LIMIT_MAX: positiveInt(10),
-  EMAIL_ACTION_RATE_LIMIT_WINDOW_MINUTES: positiveInt(60),
-  EMAIL_ACTION_RATE_LIMIT_MAX: positiveInt(5),
-  MFA_RATE_LIMIT_MAX: positiveInt(10),
+  AUTH_RATE_LIMIT_WINDOW_MINUTES: z.coerce.number().int().min(1).default(1),
+  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(5).default(5),
+  EMAIL_ACTION_RATE_LIMIT_WINDOW_MINUTES: z.coerce.number().int().min(60).default(60),
+  EMAIL_ACTION_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(3).default(3),
+  MFA_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(5).default(5),
   INVITATION_RATE_LIMIT_PER_HOUR: positiveInt(30),
   REPORT_RATE_LIMIT_PER_HOUR: positiveInt(20),
+  MARKETPLACE_READ_RATE_LIMIT_PER_MINUTE: positiveInt(120),
   SESSION_LIFETIME_HOURS: positiveInt(336),
   MFA_CHALLENGE_TTL_MINUTES: positiveInt(5),
   MAX_COVERAGE_DESTINATIONS: positiveInt(20),
@@ -204,9 +214,14 @@ function storageConfig(parsed) {
 }
 
 export function loadConfig(env = process.env) {
-  const parsed = envSchema.parse(env);
+  const result = envSchema.safeParse(env);
+  if (!result.success) {
+    const fields = [...new Set(result.error.issues.map((issue) => issue.path.join('.') || 'storage/scanner settings'))];
+    throw Object.assign(new Error(`Invalid environment settings: ${fields.join(', ')}.`), { code: 'INVALID_DEPLOYMENT_CONFIG' });
+  }
+  const parsed = result.data;
   if (parsed.WEBHOOK_ALLOW_INSECURE_URLS && env.NODE_ENV === 'production') {
-    throw new Error('WEBHOOK_ALLOW_INSECURE_URLS must not be enabled in production.');
+    throw Object.assign(new Error('WEBHOOK_ALLOW_INSECURE_URLS must not be enabled in production.'), { code: 'INVALID_DEPLOYMENT_CONFIG' });
   }
   if (env.NODE_ENV === 'production') {
     if (parsed.STORAGE_PROVIDER === 'local') throw new Error('STORAGE_PROVIDER=local is for development only; use s3 or azure in production.');
@@ -214,6 +229,14 @@ export function loadConfig(env = process.env) {
     if (env.EMAIL_PROVIDER === 'console') throw new Error('EMAIL_PROVIDER=console is for development only; use resend or smtp in production.');
   }
   return {
+    port: parsed.PORT,
+    cookieName: parsed.SESSION_COOKIE_NAME,
+    http: {
+      trustedProxies: parsed.TRUST_PROXY,
+      allowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
+      corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
+      trustProxyHops: parsed.TRUST_PROXY_HOPS,
+    },
     emailVerificationRequired: parsed.EMAIL_VERIFICATION_REQUIRED,
     defaultCountry: parsed.DEFAULT_COUNTRY,
     defaultCurrency: parsed.DEFAULT_CURRENCY,
@@ -262,6 +285,7 @@ export function loadConfig(env = process.env) {
       mfa: { windowMs: parsed.AUTH_RATE_LIMIT_WINDOW_MINUTES * 60000, limit: parsed.MFA_RATE_LIMIT_MAX },
       invitation: { windowMs: 3600000, limit: parsed.INVITATION_RATE_LIMIT_PER_HOUR },
       report: { windowMs: 3600000, limit: parsed.REPORT_RATE_LIMIT_PER_HOUR },
+      marketplaceRead: { windowMs: 60000, limit: parsed.MARKETPLACE_READ_RATE_LIMIT_PER_MINUTE },
       destinationSearch: { windowMs: 60000, limit: parsed.DESTINATION_SEARCH_RATE_LIMIT_PER_MINUTE },
       accountExport: { windowMs: 3600000, limit: parsed.ACCOUNT_EXPORT_RATE_LIMIT_PER_HOUR },
       documentUpload: { windowMs: 3600000, limit: parsed.DOCUMENT_UPLOAD_RATE_LIMIT_PER_HOUR },
@@ -270,10 +294,6 @@ export function loadConfig(env = process.env) {
       publicApi: { windowMs: 60000, limit: parsed.PUBLIC_API_RATE_LIMIT_PER_MINUTE },
     },
     storage: storageConfig(parsed),
-    http: {
-      corsAllowedOrigins: parsed.CORS_ALLOWED_ORIGINS,
-      trustProxyHops: parsed.TRUST_PROXY_HOPS,
-    },
     logLevel: parsed.LOG_LEVEL,
     malwareScanner: parsed.MALWARE_SCANNER
       ? { provider: parsed.MALWARE_SCANNER, host: parsed.CLAMAV_HOST ?? null, port: parsed.CLAMAV_PORT, socket: parsed.CLAMAV_SOCKET ?? null, timeoutMs: parsed.CLAMAV_TIMEOUT_MS }

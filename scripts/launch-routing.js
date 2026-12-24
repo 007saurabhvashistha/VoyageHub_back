@@ -22,9 +22,9 @@ try {
     await client.query('COMMIT');
   }
   console.log(JSON.stringify(report, null, 2));
-} catch (error) {
+} catch {
   await client.query('ROLLBACK').catch(() => {});
-  console.error(`Routing launch failed: ${error.message}`);
+  console.error('Routing launch failed. Verify database access and routing configuration.');
   process.exitCode = 1;
 } finally {
   client.release();

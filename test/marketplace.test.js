@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -29,9 +29,11 @@ const migrations = await Promise.all(migrationNames.map(async (name) => {
   return readFile(fileURLToPath(migrationUrl), 'utf8');
 }));
 const testPools = new Map();
-const testTokenEncryptionKey = Buffer.alloc(32, 29);
-const testMfaEncryptionKey = Buffer.alloc(32, 31);
-const testGuestDataEncryptionKey = Buffer.alloc(32, 37);
+const testTokenEncryptionKey = randomBytes(32);
+const testMfaEncryptionKey = randomBytes(32);
+const testGuestDataEncryptionKey = randomBytes(32);
+const testPassword = randomUUID();
+const testSmtpPassword = randomUUID();
 const destinationIds = {
   jp: '00000000-0000-4000-8000-000000000001',
   kyoto: '00000000-0000-4000-8000-000000000002',
@@ -70,7 +72,7 @@ function createMemoryStorage() {
   };
 }
 
-async function startMarketplaceApp(context, { crmItineraryCreate } = {}) {
+async function startMarketplaceApp(context, { crmItineraryCreate, marketplaceReadRateLimit, trustedProxies = config.http.trustedProxies } = {}) {
   const database = new PGlite();
   await database.waitReady;
   const pool = new EmbeddedPostgresPool(database);
@@ -84,7 +86,7 @@ async function startMarketplaceApp(context, { crmItineraryCreate } = {}) {
       return [{ date: '2026-10-05', base: query.get('base'), quote: query.get('quotes'), rate: query.get('base') === 'USD' ? 83 : 90 }];
     },
   });
-  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate }).listen(0, '127.0.0.1');
+  const server = createApp({ pool, secureCookies: false, emailDelivery: async () => {}, tokenEncryptionKey: testTokenEncryptionKey, mfaEncryptionKey: testMfaEncryptionKey, storage, guestDataEncryptionKey: testGuestDataEncryptionKey, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit, trustedProxies }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   testPools.set(baseUrl, pool);
@@ -108,10 +110,10 @@ async function seedCleanDocuments(pool, organizationId, businessType, countryCod
   }
 }
 
-async function register(baseUrl, { name, organization, email, role, countryCode, coverage, propertyCity, documents = true }) {
+async function register(baseUrl, { name, organization, email, role, countryCode, coverage, propertyCity, documents = true, headers = {} }) {
   const response = await fetch(`${baseUrl}/v1/auth/register`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({
       full_name: name,
       organization_name: organization,
@@ -120,7 +122,7 @@ async function register(baseUrl, { name, organization, email, role, countryCode,
       business_type: role,
       coverage_destination_ids: destinationIdsFor(coverage),
       property_destination_id: propertyCity ? destinationIdsFor(propertyCity)[0] : null,
-      password: 'marketplace-test-password',
+      password: testPassword,
     }),
   });
   assert.equal(response.status, 201);
@@ -132,7 +134,7 @@ async function register(baseUrl, { name, organization, email, role, countryCode,
   const login = await fetch(`${baseUrl}/v1/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'marketplace-test-password', business_type: role }),
+    body: JSON.stringify({ email, password: testPassword, business_type: role }),
   });
   assert.equal(login.status, 200);
   return {
@@ -140,6 +142,23 @@ async function register(baseUrl, { name, organization, email, role, countryCode,
     cookie: login.headers.get('set-cookie').split(';')[0],
   };
 }
+
+test('marketplace GET requests are rate-limited without blocking writes', async (context) => {
+  const { baseUrl } = await startMarketplaceApp(context, { marketplaceReadRateLimit: { windowMs: 60000, limit: 2 } });
+  const agency = await register(baseUrl, { name: 'Read Limit Agent', organization: 'Read Limit Agency', email: 'read-limit-agency@example.test', role: 'agency', countryCode: 'IN' });
+
+  assert.equal((await api(baseUrl, '/v1/marketplace/requests', agency)).response.status, 200);
+  const lastAllowedRead = await api(baseUrl, '/v1/marketplace/requests', agency);
+  assert.equal(lastAllowedRead.response.status, 200);
+  assert.ok(lastAllowedRead.response.headers.has('ratelimit'));
+
+  const limitedRead = await api(baseUrl, '/v1/marketplace/requests', agency);
+  assert.equal(limitedRead.response.status, 429);
+  assert.equal(limitedRead.body.error.code, 'RATE_LIMITED');
+
+  const write = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  assert.equal(write.response.status, 201);
+});
 
 async function promoteTestAdmin(pool, account) {
   await pool.query('UPDATE users SET is_platform_admin = TRUE WHERE id = $1', [account.session.user.id]);
@@ -190,6 +209,35 @@ function requestInput() {
 function hotelRequestInput() {
   return { ...requestInput(), requirement_type: 'hotel_only', services: ['hotel'] };
 }
+
+test('agency request templates are reusable and scoped to their owner organization', async (context) => {
+  const { baseUrl } = await startMarketplaceApp(context);
+  const owner = await register(baseUrl, { name: 'Template Owner', organization: 'Template Agency', email: 'template-owner@example.test', role: 'agency', countryCode: 'IN' });
+  const otherAgency = await register(baseUrl, { name: 'Other Agent', organization: 'Other Agency', email: 'template-other@example.test', role: 'agency', countryCode: 'IN' });
+  const draft = await api(baseUrl, '/v1/marketplace/requests', owner, { method: 'POST', body: requestInput() });
+  assert.equal(draft.response.status, 201);
+
+  const saved = await api(baseUrl, '/v1/marketplace/request-templates', owner, {
+    method: 'POST',
+    body: { name: 'Kyoto Family Trip', source_request_id: draft.body.request.id },
+  });
+  assert.equal(saved.response.status, 201);
+  assert.deepEqual(saved.body.template.payload.destinations, [{ name: 'Kyoto', nights: null }]);
+  assert.equal(saved.body.template.payload.travel_start_date, null);
+  assert.equal(saved.body.template.payload.travel_end_date, null);
+  assert.equal(saved.body.template.payload.budget_min_minor, 100000);
+
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', owner)).body.templates.length, 1);
+  assert.deepEqual((await api(baseUrl, '/v1/marketplace/request-templates', otherAgency)).body.templates, []);
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', otherAgency, {
+    method: 'POST',
+    body: { name: 'Stolen template', source_request_id: draft.body.request.id },
+  })).response.status, 404);
+  assert.equal((await api(baseUrl, '/v1/marketplace/request-templates', owner, {
+    method: 'POST',
+    body: { name: 'kyoto family trip', source_request_id: draft.body.request.id },
+  })).body.error.code, 'REQUEST_TEMPLATE_NAME_EXISTS');
+});
 
 test('agency publishes an allowlisted request, only matched verified DMC sees it, and award stays tenant-scoped', async (context) => {
   const { pool, baseUrl } = await startMarketplaceApp(context);
@@ -504,6 +552,21 @@ test('request detail, decline, offer revision history, withdrawal, and close are
   const declined = await api(baseUrl, `/v1/marketplace/requests/${secondDraft.body.request.id}/decline`, dmc, { method: 'POST', body: { reason: 'Outside our current delivery capacity.' } });
   assert.equal(declined.response.status, 204);
 
+  const responsesPath = (id) => `/v1/marketplace/requests/${id}/seller-responses`;
+  const viewedResponses = await api(baseUrl, responsesPath(firstDraft.body.request.id), agency);
+  assert.equal(viewedResponses.response.status, 200);
+  assert.deepEqual(viewedResponses.body.sellers.map((seller) => [seller.name, seller.responseStatus]), [['Workflow DMC', 'viewed']]);
+  assert.deepEqual(viewedResponses.body.summary, { matched: 1, viewed: 1, offered: 0, declined: 0, notViewed: 0 });
+  const declinedResponses = await api(baseUrl, responsesPath(secondDraft.body.request.id), agency);
+  assert.equal(declinedResponses.body.sellers[0].responseStatus, 'declined');
+  assert.equal(JSON.stringify(declinedResponses.body).includes('delivery capacity'), false);
+  assert.equal((await api(baseUrl, responsesPath(firstDraft.body.request.id), dmc)).response.status, 403);
+  assert.equal((await api(baseUrl, responsesPath(firstDraft.body.request.id), admin)).response.status, 404);
+  assert.equal((await api(baseUrl, responsesPath('not-a-uuid'), agency)).response.status, 404);
+  const firstViewedAt = (await pool.query('SELECT viewed_at FROM request_targets WHERE request_id = $1', [firstDraft.body.request.id])).rows[0].viewed_at;
+  await api(baseUrl, `/v1/marketplace/requests/${firstDraft.body.request.id}`, dmc);
+  assert.deepEqual((await pool.query('SELECT viewed_at FROM request_targets WHERE request_id = $1', [firstDraft.body.request.id])).rows[0].viewed_at, firstViewedAt);
+
   const submitted = await api(baseUrl, `/v1/marketplace/requests/${firstDraft.body.request.id}/offers`, dmc, {
     method: 'POST',
     body: { total_minor: 172000, currency: 'USD', inclusions: ['guide'], exclusions: [], validity_until: new Date(Date.now() + 4 * 86400000).toISOString() },
@@ -733,7 +796,7 @@ test('email adapters stay disabled without configuration and send encrypted acti
   const deliver = createResendEmailDelivery({
     pool,
     provider: 'resend',
-    apiKey: 'test-provider-key',
+    apiKey: randomUUID(),
     from: 'Lead Exchange <no-reply@example.test>',
     appBaseUrl: 'https://lead.example.test',
     tokenEncryptionKey: testTokenEncryptionKey,
@@ -762,7 +825,7 @@ test('email adapters stay disabled without configuration and send encrypted acti
     host: 'smtp.example.test',
     port: 587,
     user: 'smtp-user',
-    pass: 'smtp-password',
+    pass: testSmtpPassword,
     from: 'Lead Exchange <no-reply@example.test>',
     appBaseUrl: 'https://lead.example.test',
     tokenEncryptionKey: testTokenEncryptionKey,
@@ -780,7 +843,7 @@ test('email adapters stay disabled without configuration and send encrypted acti
     host: 'smtp.example.test',
     port: 587,
     secure: false,
-    auth: { user: 'smtp-user', pass: 'smtp-password' },
+    auth: { user: 'smtp-user', pass: testSmtpPassword },
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 10000,
@@ -788,6 +851,13 @@ test('email adapters stay disabled without configuration and send encrypted acti
   assert.equal(smtpMessage.to, 'email-adapter@example.test');
   assert.equal(smtpMessage.subject, 'Verify your email');
   assert.match(smtpMessage.text, /https:\/\/lead\.example\.test\/verify-email\?token=/);
+  const privateText = randomUUID();
+  const privateNotification = { title: privateText, message: privateText, data: { privateText } };
+  await smtpDeliver({ recipientEmail: 'email-adapter@example.test', notification: privateNotification });
+  assert.equal(smtpMessage.subject, 'VoyageHub notification');
+  assert.equal(JSON.stringify(smtpMessage).includes(privateText), false);
+  await deliver({ idempotencyKey: randomUUID(), recipientEmail: 'email-adapter@example.test', notification: privateNotification });
+  assert.equal(sentRequest.options.body.includes(privateText), false);
 });
 
 test('ordinary notification delivery remains blocked until the recipient verifies email', async (context) => {
@@ -951,10 +1021,10 @@ test('reference data comes from standard sources and team roles gate invitations
   const preview = await (await fetch(`${baseUrl}/v1/auth/invitations/preview?token=${encodeURIComponent(token)}`)).json();
   assert.equal(preview.invitation.organizationName, 'Team Agency');
   const accept = (body) => fetch(`${baseUrl}/v1/auth/invitations/accept`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  assert.equal((await accept({ token, full_name: 'Team Staff', password: 'team-staff-password' })).status, 201);
-  assert.equal((await accept({ token, full_name: 'Team Staff', password: 'team-staff-password' })).status, 404);
+  assert.equal((await accept({ token, full_name: 'Team Staff', password: testPassword })).status, 201);
+  assert.equal((await accept({ token, full_name: 'Team Staff', password: testPassword })).status, 404);
 
-  const staff = await signIn(baseUrl, 'staff@example.test', 'team-staff-password', 'agency');
+  const staff = await signIn(baseUrl, 'staff@example.test', testPassword, 'agency');
   assert.equal(staff.session.organization.id, owner.session.organization.id);
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', staff, { method: 'POST', body: requestInput() })).response.status, 201);
   const forbiddenAward = await api(baseUrl, `/v1/marketplace/requests/${randomUUID()}/award`, staff, { method: 'POST', body: { offer_id: randomUUID() } });
@@ -1024,8 +1094,21 @@ test('existing users can accept a second organization invitation and switch only
   assert.equal(switchedMe.body.organization.id, invitedUser.session.organization.id);
 
   await pool.query('UPDATE organizations SET suspended_at = NOW() WHERE id = $1', [invitedUser.session.organization.id]);
-  const relogin = await signIn(baseUrl, 'multi-org@example.test', 'marketplace-test-password', 'agency');
+  const relogin = await signIn(baseUrl, 'multi-org@example.test', testPassword, 'agency');
   assert.equal(relogin.session.organization.id, destination.session.organization.id);
+  await pool.query('INSERT INTO organization_memberships (id, user_id, organization_id, access_role) VALUES ($1, $2, $3, $4)', [randomUUID(), unrelatedUser.session.user.id, invitedUser.session.organization.id, 'viewer']);
+  const blockedDeletion = await api(baseUrl, '/v1/account/deletion', relogin, { method: 'POST', body: { password: testPassword } });
+  assert.equal(blockedDeletion.body.error.code, 'OWNERSHIP_TRANSFER_REQUIRED');
+  await pool.query('DELETE FROM organization_memberships WHERE user_id = $1 AND organization_id = $2', [unrelatedUser.session.user.id, invitedUser.session.organization.id]);
+  const deletion = await api(baseUrl, '/v1/account/deletion', relogin, { method: 'POST', body: { password: testPassword } });
+  assert.equal(deletion.response.status, 202);
+  assert.equal(deletion.body.closesOrganization, false);
+  const closure = await pool.query('SELECT closure_scheduled_for FROM organizations WHERE id = $1', [invitedUser.session.organization.id]);
+  assert.ok(closure.rows[0].closure_scheduled_for);
+  const returnDuringGrace = await signIn(baseUrl, 'multi-org@example.test', testPassword, 'agency');
+  assert.equal((await api(baseUrl, '/v1/account/deletion/cancel', returnDuringGrace, { method: 'POST', body: {} })).response.status, 200);
+  const cancelledClosure = await pool.query('SELECT closure_scheduled_for FROM organizations WHERE id = $1', [invitedUser.session.organization.id]);
+  assert.equal(cancelledClosure.rows[0].closure_scheduled_for, null);
 });
 
 test('offers carry line items, payment terms and hotel fields; reminders fire once; reports and suspension are enforced', async (context) => {
@@ -1093,13 +1176,13 @@ test('offers carry line items, payment terms and hotel fields; reminders fire on
   const suspended = await api(baseUrl, `/v1/admin/organizations/${dmc.session.organization.id}/suspend`, admin, { method: 'POST', body: { reason: 'Repeated off-platform payment requests.' } });
   assert.equal(suspended.body.withdrawnOffers, 1);
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', dmc)).response.status, 401);
-  const blockedLogin = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'detail-dmc@example.test', password: 'marketplace-test-password', business_type: 'dmc' }) });
+  const blockedLogin = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'detail-dmc@example.test', password: testPassword, business_type: 'dmc' }) });
   assert.equal(blockedLogin.status, 403);
   assert.equal((await blockedLogin.json()).error.code, 'ORGANIZATION_SUSPENDED');
   const directory = await api(baseUrl, '/v1/marketplace/suppliers?search=Detail', agency);
   assert.deepEqual(directory.body.suppliers.map((supplier) => supplier.name), ['Detail Kyoto Inn']);
   assert.equal((await api(baseUrl, `/v1/admin/organizations/${dmc.session.organization.id}/reinstate`, admin, { method: 'POST', body: { reason: 'Appeal reviewed and accepted.' } })).response.status, 200);
-  await signIn(baseUrl, 'detail-dmc@example.test', 'marketplace-test-password', 'dmc');
+  await signIn(baseUrl, 'detail-dmc@example.test', testPassword, 'dmc');
 });
 
 async function approveSellers(baseUrl, admin, sellers) {
@@ -1109,7 +1192,7 @@ async function approveSellers(baseUrl, admin, sellers) {
 }
 
 test('destination master data drives search, hierarchical matching and admin management', async (context) => {
-  const { pool, baseUrl } = await startMarketplaceApp(context);
+  const { pool, baseUrl } = await startMarketplaceApp(context, { trustedProxies: ['127.0.0.1'] });
   const admin = await register(baseUrl, { name: 'Places Admin', organization: 'Places Ops', email: 'places-admin@example.test', role: 'agency', countryCode: 'IN' });
   await promoteTestAdmin(pool, admin);
 
@@ -1127,17 +1210,17 @@ test('destination master data drives search, hierarchical matching and admin man
   assert.equal((await api(baseUrl, '/v1/admin/destinations', admin, { method: 'POST', body: { kind: 'city', name: 'Fes', country_code: 'MA', parent_id: kansai.body.destination.id } })).response.status, 400);
   assert.equal((await fetch(`${baseUrl}/v1/reference-data/destinations?q=heijo`).then((response) => response.json())).destinations[0].name, 'Nara');
 
-  const badSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Bad Hotel', organization_name: 'Bad Hotel', email: 'bad-hotel@example.test', country_code: 'JP', business_type: 'hotelier', property_destination_id: destinationIds.jp, password: 'marketplace-test-password' }) });
+  const badSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.2' }, body: JSON.stringify({ full_name: 'Bad Hotel', organization_name: 'Bad Hotel', email: 'bad-hotel@example.test', country_code: 'JP', business_type: 'hotelier', property_destination_id: destinationIds.jp, password: testPassword }) });
   assert.equal(badSignup.status, 400);
 
   const agency = await register(baseUrl, { name: 'Places Agency', organization: 'Places Agency', email: 'places-agency@example.test', role: 'agency', countryCode: 'IN' });
   const countryDmc = await register(baseUrl, { name: 'Japan DMC', organization: 'All Japan DMC', email: 'places-jp@example.test', role: 'dmc', countryCode: 'JP', coverage: 'jp' });
-  const regionDmc = await register(baseUrl, { name: 'Kansai DMC', organization: 'Kansai Specialists', email: 'places-kansai@example.test', role: 'dmc', countryCode: 'JP' }).catch(() => null);
+  const regionDmc = await register(baseUrl, { name: 'Kansai DMC', organization: 'Kansai Specialists', email: 'places-kansai@example.test', role: 'dmc', countryCode: 'JP', headers: { 'x-forwarded-for': '192.0.2.1' } }).catch(() => null);
   assert.equal(regionDmc, null, 'registration requires at least one coverage destination');
-  const kansaiSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Kansai DMC', organization_name: 'Kansai Specialists', email: 'places-kansai@example.test', country_code: 'JP', business_type: 'dmc', coverage_destination_ids: [kansai.body.destination.id], password: 'marketplace-test-password' }) });
+  const kansaiSignup = await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Kansai DMC', organization_name: 'Kansai Specialists', email: 'places-kansai@example.test', country_code: 'JP', business_type: 'dmc', coverage_destination_ids: [kansai.body.destination.id], password: testPassword }) });
   assert.equal(kansaiSignup.status, 201);
   await pool.query("UPDATE users SET email_verified_at = NOW() WHERE email = 'places-kansai@example.test'");
-  const kansaiDmc = await signIn(baseUrl, 'places-kansai@example.test', 'marketplace-test-password', 'dmc');
+  const kansaiDmc = await signIn(baseUrl, 'places-kansai@example.test', testPassword, 'dmc');
   await seedCleanDocuments(pool, kansaiDmc.session.organization.id, 'dmc', 'JP');
   const osakaHotel = await register(baseUrl, { name: 'Osaka Hotel', organization: 'Osaka Bay Hotel', email: 'places-osaka@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'osaka' });
   await approveSellers(baseUrl, admin, [countryDmc, kansaiDmc, osakaHotel]);
@@ -1191,7 +1274,7 @@ test('legal documents are versioned, required at sign-up and re-accepted after e
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', agency)).response.status, 200);
   assert.equal((await api(baseUrl, '/v1/legal/acceptances', agency, { method: 'POST', body: { document_ids: [published.cookies.id] } })).body.error.code, 'DOCUMENT_NOT_CURRENT');
 
-  const signup = (acceptedIds) => fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'New Agency', organization_name: 'New Agency', email: 'legal-new@example.test', country_code: 'IN', business_type: 'agency', password: 'marketplace-test-password', accepted_legal_document_ids: acceptedIds }) });
+  const signup = (acceptedIds) => fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'New Agency', organization_name: 'New Agency', email: 'legal-new@example.test', country_code: 'IN', business_type: 'agency', password: testPassword, accepted_legal_document_ids: acceptedIds }) });
   const missing = await signup([published.terms.id]);
   assert.equal(missing.status, 400);
   assert.equal((await missing.json()).error.code, 'LEGAL_ACCEPTANCE_REQUIRED');
@@ -1232,37 +1315,45 @@ test('account export and deletion respect ownership, the grace period and anonym
   assert.equal(data.user.email, 'privacy-dmc@example.test');
   assert.equal(data.messagesSent[0].body, 'Is an English speaking guide required?');
   assert.equal(data.organization.offers.length, 1);
+  assert.equal(Object.hasOwn(data.organization.offers[0], 'seller_organization_id'), false);
+  await pool.query('ALTER TABLE offers ADD COLUMN privacy_probe TEXT');
+  await pool.query('UPDATE offers SET privacy_probe = $1', [randomUUID()]);
+  const filteredExport = await (await fetch(`${baseUrl}/v1/account/export`, { headers: { cookie: dmc.cookie } })).json();
+  assert.equal(Object.hasOwn(filteredExport.organization.offers[0], 'privacy_probe'), false);
   assert.deepEqual(data.organization.coverage.map((item) => item.name), ['Kyoto']);
 
   const invited = await api(baseUrl, '/v1/organization/invitations', agency, { method: 'POST', body: { email: 'privacy-staff@example.test', role: 'member' } });
   const token = new URLSearchParams(invited.body.acceptPath.split('?')[1]).get('token');
-  await fetch(`${baseUrl}/v1/auth/invitations/accept`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, full_name: 'Privacy Staff', password: 'privacy-staff-password' }) });
-  const staff = await signIn(baseUrl, 'privacy-staff@example.test', 'privacy-staff-password', 'agency');
+  await fetch(`${baseUrl}/v1/auth/invitations/accept`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, full_name: 'Privacy Staff', password: testPassword }) });
+  const staff = await signIn(baseUrl, 'privacy-staff@example.test', testPassword, 'agency');
+  const staffDirectory = await api(baseUrl, '/v1/organization/members', staff);
+  assert.equal(staffDirectory.body.members.find((member) => !member.isYou).email, undefined);
+  assert.equal(staffDirectory.body.members.find((member) => member.isYou).email, 'privacy-staff@example.test');
   const deleteAccount = (account, password) => api(baseUrl, '/v1/account/deletion', account, { method: 'POST', body: { password } });
 
-  assert.equal((await deleteAccount(admin, 'marketplace-test-password')).body.error.code, 'ADMIN_ACCOUNT');
-  assert.equal((await deleteAccount(agency, 'marketplace-test-password')).body.error.code, 'OWNERSHIP_TRANSFER_REQUIRED');
+  assert.equal((await deleteAccount(admin, testPassword)).body.error.code, 'ADMIN_ACCOUNT');
+  assert.equal((await deleteAccount(agency, testPassword)).body.error.code, 'OWNERSHIP_TRANSFER_REQUIRED');
   assert.equal((await deleteAccount(staff, 'wrong-password')).body.error.code, 'INVALID_PASSWORD');
   await api(baseUrl, '/v1/admin/settings/account_deletion_grace_days', admin, { method: 'PUT', body: { value: 7 } });
-  const staffDeletion = await deleteAccount(staff, 'privacy-staff-password');
+  const staffDeletion = await deleteAccount(staff, testPassword);
   assert.equal(staffDeletion.response.status, 202);
   assert.equal(staffDeletion.body.closesOrganization, false);
   assert.ok(Math.abs(new Date(staffDeletion.body.scheduledFor) - (Date.now() + 7 * 86400000)) < 60000);
 
-  const dmcDeletion = await deleteAccount(dmc, 'marketplace-test-password');
+  const dmcDeletion = await deleteAccount(dmc, testPassword);
   assert.deepEqual([dmcDeletion.response.status, dmcDeletion.body.closesOrganization, dmcDeletion.body.withdrawnOffers], [202, true, 1]);
   assert.equal((await pool.query('SELECT status FROM offers WHERE id = $1', [offer.body.offer.id])).rows[0].status, 'withdrawn');
   assert.equal((await api(baseUrl, '/v1/auth/me', dmc)).response.status, 401);
-  const returning = await signIn(baseUrl, 'privacy-dmc@example.test', 'marketplace-test-password', 'dmc');
+  const returning = await signIn(baseUrl, 'privacy-dmc@example.test', testPassword, 'dmc');
   assert.ok((await api(baseUrl, '/v1/auth/me', returning)).body.account.deletionScheduledFor);
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', returning)).body.error.code, 'ACCOUNT_DELETION_PENDING');
   assert.equal((await api(baseUrl, '/v1/marketplace/suppliers?search=Privacy', agency)).body.suppliers.length, 0);
   assert.equal((await api(baseUrl, '/v1/account/deletion/cancel', returning, { method: 'POST', body: {} })).response.status, 200);
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', returning)).response.status, 200);
   assert.equal((await api(baseUrl, '/v1/marketplace/suppliers?search=Privacy', agency)).body.suppliers.length, 1);
-  assert.equal((await deleteAccount(returning, 'marketplace-test-password')).response.status, 202);
+  assert.equal((await deleteAccount(returning, testPassword)).response.status, 202);
 
-  await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Never Verified', organization_name: 'Abandoned Signup', email: 'privacy-unverified@example.test', country_code: 'IN', business_type: 'agency', password: 'marketplace-test-password' }) });
+  await fetch(`${baseUrl}/v1/auth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ full_name: 'Never Verified', organization_name: 'Abandoned Signup', email: 'privacy-unverified@example.test', country_code: 'IN', business_type: 'agency', password: testPassword }) });
   await pool.query("UPDATE users SET created_at = NOW() - INTERVAL '31 days' WHERE email = 'privacy-unverified@example.test'");
 
   assert.deepEqual(await processAccountRetention(pool), { anonymizedUsers: 0, closedOrganizations: 0, purgedUnverifiedUsers: 1, failures: 0 });
@@ -1275,12 +1366,15 @@ test('account export and deletion respect ownership, the grace period and anonym
   const closed = await pool.query('SELECT name, closed_at FROM organizations WHERE id = $1', [dmc.session.organization.id]);
   assert.equal(closed.rows[0].name, 'Closed organization');
   assert.ok(closed.rows[0].closed_at);
-  const oldLogin = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'privacy-dmc@example.test', password: 'marketplace-test-password', business_type: 'dmc' }) });
+  const oldLogin = await fetch(`${baseUrl}/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'privacy-dmc@example.test', password: testPassword, business_type: 'dmc' }) });
   assert.equal(oldLogin.status, 401);
   const members = await api(baseUrl, '/v1/organization/members', agency);
   assert.deepEqual(members.body.members.map((member) => member.role), ['owner']);
   const thread = await pool.query('SELECT u.full_name FROM request_messages m JOIN users u ON u.id = m.sender_user_id WHERE m.request_id = $1', [requestId]);
   assert.equal(thread.rows[0].full_name, 'Deleted user');
+  const invitations = await pool.query('SELECT email FROM organization_invitations WHERE accepted_user_id = $1', [staff.session.user.id]);
+  assert.equal(invitations.rowCount, 1);
+  assert.match(invitations.rows[0].email, /@deleted\.invalid$/);
 });
 
 function pdfBytes(marker = '') {
@@ -1789,9 +1883,10 @@ test('booking confirmation releases sealed guest details only to the winning sel
   const agency = await register(baseUrl, { name: 'Booking Agent', organization: 'Booking Agency', email: 'booking-agency@example.test', role: 'agency', countryCode: 'IN' });
   const hotel = await register(baseUrl, { name: 'Booking Hotel', organization: 'Kyoto Booking Inn', email: 'booking-hotel@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'Kyoto' });
   const dmc = await register(baseUrl, { name: 'Losing Seller', organization: 'Losing Hotel', email: 'booking-dmc@example.test', role: 'hotelier', countryCode: 'JP', propertyCity: 'Kyoto' });
+  const destinationManager = await register(baseUrl, { name: 'Destination Manager', organization: 'Kyoto Destination Co', email: 'booking-real-dmc@example.test', role: 'dmc', countryCode: 'JP', coverage: 'kyoto' });
   assert.deepEqual((await api(baseUrl, '/v1/notifications/preferences', agency)).body.preferences, { inAppEnabled: true, emailEnabled: true, emailFrequency: 'instant', updatedAt: null });
   assert.equal((await api(baseUrl, '/v1/notifications/preferences', agency, { method: 'PUT', body: { in_app_enabled: true, email_enabled: true, email_frequency: 'daily' } })).body.preferences.emailFrequency, 'daily');
-  for (const seller of [hotel, dmc]) {
+  for (const seller of [hotel, dmc, destinationManager]) {
     await api(baseUrl, `/v1/admin/seller-profiles/${seller.session.organization.id}/decision`, admin, { method: 'POST', body: { decision: 'approved', reason: 'Business details reviewed.' } });
   }
   const draft = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: hotelRequestInput() });
@@ -1830,6 +1925,36 @@ test('booking confirmation releases sealed guest details only to the winning sel
   assert.equal((await confirm(agency, details)).body.error.code, 'BOOKING_ALREADY_CONFIRMED');
   const stored = await pool.query('SELECT ciphertext FROM booking_guest_details WHERE award_id = $1', [awardId]);
   assert.equal(stored.rows[0].ciphertext.includes('Asha'), false);
+  const privateMessageId = randomUUID();
+  await pool.query(
+    `INSERT INTO request_messages
+       (id, request_id, sender_organization_id, recipient_organization_id, sender_user_id, body)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [privateMessageId, requestId, agency.session.organization.id, hotel.session.organization.id, agency.session.user.id, 'Please confirm the twin room arrangement.'],
+  );
+  const supportViewPath = `/v1/admin/organizations/${agency.session.organization.id}/support-view`;
+  assert.equal((await api(baseUrl, supportViewPath, agency, { method: 'POST', body: { reason: 'Support follow-up' } })).response.status, 403);
+  assert.equal((await api(baseUrl, supportViewPath, admin, { method: 'POST', body: { reason: 'short' } })).response.status, 400);
+  const supportView = await api(baseUrl, supportViewPath, admin, { method: 'POST', body: { reason: 'Investigating booking support request #4821.' } });
+  assert.equal(supportView.response.status, 200);
+  assert.equal(supportView.response.headers.get('cache-control'), 'no-store');
+  assert.equal(supportView.body.readOnly, true);
+  assert.equal(supportView.body.bookings.length, 1);
+  assert.equal(supportView.body.bookings[0].guestDetailsState, 'available');
+  assert.deepEqual(supportView.body.bookings[0].guestDetails.guests.map((guest) => guest.fullName), ['Asha Rao', 'Vikram Rao']);
+  assert.equal(supportView.body.messages[0].body, 'Please confirm the twin room arrangement.');
+  assert.equal(Object.hasOwn(supportView.body.bookings[0], 'guest_ciphertext'), false);
+  assert.equal(Object.hasOwn(supportView.body.members[0], 'email'), false);
+  assert.equal(Object.hasOwn(supportView.body.members[0], 'password_hash'), false);
+  assert.equal(Object.hasOwn(supportView.body, 'verificationDocuments'), false);
+  const supportAudit = await api(baseUrl, `/v1/admin/audit-events?source=support_view&organizationId=${agency.session.organization.id}`, admin);
+  assert.equal(supportAudit.body.pagination.total, 1);
+  assert.equal(supportAudit.body.events[0].action, 'support_view.accessed');
+  assert.equal(supportAudit.body.events[0].details.reason, 'Investigating booking support request #4821.');
+  assert.equal(supportAudit.body.events[0].details.resultCounts.bookings, 1);
+  assert.deepEqual(supportAudit.body.events[0].details.recordIds.bookings, [awardId]);
+  assert.deepEqual(supportAudit.body.events[0].details.recordIds.privateMessages, [privateMessageId]);
+  await assert.rejects(pool.query('UPDATE admin_support_view_accesses SET reason = $2 WHERE id = $1', [supportAudit.body.events[0].id, 'Changed audit history reason.']));
   assert.equal((await api(baseUrl, `/v1/marketplace/awards/${awardId}`, agency)).body.award.guestDetailsReleased, true);
   assert.ok((await api(baseUrl, '/v1/notifications', hotel)).body.notifications.some((item) => item.type === 'booking_confirmed'));
 
@@ -1842,6 +1967,9 @@ test('booking confirmation releases sealed guest details only to the winning sel
 
   const sellerConfirmed = await api(baseUrl, `/v1/bookings/${awardId}/seller-confirmation`, hotel, { method: 'POST', body: { confirmation_number: 'KY-48213', note: 'Twin beds noted.' } });
   assert.deepEqual([sellerConfirmed.body.booking.status, sellerConfirmed.body.booking.sellerConfirmationNumber], ['booked', 'KY-48213']);
+  const bookedRequest = (await api(baseUrl, `/v1/marketplace/requests/${requestId}`, agency)).body.request;
+  assert.deepEqual([bookedRequest.status, bookedRequest.lifecycleStatus], ['awarded', 'booked']);
+  assert.equal((await api(baseUrl, '/v1/marketplace/requests', agency)).body.requests.find((item) => item.id === requestId).lifecycleStatus, 'booked');
   assert.ok((await api(baseUrl, '/v1/notifications', agency)).body.notifications.some((item) => item.type === 'booking_seller_confirmed'));
 
   const trustPath = `/v1/trust/bookings/${awardId}`;
@@ -1854,6 +1982,11 @@ test('booking confirmation releases sealed guest details only to the winning sel
   assert.equal((await api(baseUrl, `${trustPath}/reviews`, hotel, { method: 'POST', body: { rating: 4 } })).response.status, 201);
   assert.deepEqual((await api(baseUrl, `/v1/trust/organizations/${agency.session.organization.id}/ratings`, hotel)).body.ratings, { count: 1, average: 4 });
   assert.equal((await api(baseUrl, trustPath, dmc)).response.status, 404);
+  const nextRequest = await api(baseUrl, '/v1/marketplace/requests', agency, { method: 'POST', body: requestInput() });
+  await api(baseUrl, `/v1/marketplace/requests/${nextRequest.body.request.id}/publish`, agency, { method: 'POST', body: {} });
+  const dmcInbox = await api(baseUrl, '/v1/marketplace/requests', destinationManager);
+  const ratedRequest = dmcInbox.body.requests.find((request) => request.id === nextRequest.body.request.id);
+  assert.deepEqual(ratedRequest.agencyRating, { count: 1, average: 4 });
 
   const openedDispute = await api(baseUrl, `${trustPath}/disputes`, agency, { method: 'POST', body: { category: 'service', summary: 'The agreed transfer was not provided.', evidence: 'The driver did not arrive at the confirmed pickup time.' } });
   assert.equal(openedDispute.response.status, 201);
@@ -2136,6 +2269,17 @@ test('agencies split an award across sellers and can undo it within the window b
   assert.match((await notices(rival, 'award_undone'))[0].message, /Client changed hotel preference/);
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', rival)).body.requests[0].hasActiveOffer, true);
   assert.equal((await undo(agency)).body.error.code, 'REQUEST_NOT_AWARDED');
+  const awardAudit = await pool.query(
+    "SELECT action, actor_user_id, details FROM organization_audit_events WHERE organization_id = $1 AND action LIKE 'request.award%' ORDER BY created_at",
+    [agency.session.organization.id],
+  );
+  assert.deepEqual(awardAudit.rows.map((row) => row.action), ['request.awarded', 'request.award_undone']);
+  assert.equal(awardAudit.rows[0].actor_user_id, agency.session.user.id);
+  assert.deepEqual(awardAudit.rows[0].details.awards.map((item) => item.awardId).sort(), split.body.awards.map((item) => item.id).sort());
+  assert.equal(awardAudit.rows[0].details.notSelectedOffers, 1);
+  assert.deepEqual(awardAudit.rows[1].details.awardIds.sort(), split.body.awards.map((item) => item.id).sort());
+  assert.equal(awardAudit.rows[1].details.restoredOffers, 3);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events WHERE organization_id = $1 AND action LIKE 'request.%'", [hotel.session.organization.id])).rows[0].count, 0);
 
   const single = await award({ offer_id: rivalOffer.id });
   assert.equal(single.response.status, 201);
@@ -2174,7 +2318,7 @@ test('agency exports an owned offer option to Aviat CRM with private markup and 
     },
   });
   const exportPath = `/v1/marketplace/offers/${offer.body.offer.id}/export/aviat-crm`;
-  const payload = { api_base_url: 'https://crm.example.test/api', access_token: 'transient-test-token', offer_option_id: offer.body.offer.options[0].id, markup_percentage: 15 };
+  const payload = { api_base_url: 'https://crm.example.test/api', access_token: randomUUID(), offer_option_id: offer.body.offer.options[0].id, markup_percentage: 15 };
   assert.equal((await api(baseUrl, exportPath, otherAgency, { method: 'POST', body: payload })).response.status, 404);
   assert.equal((await api(baseUrl, exportPath, dmc, { method: 'POST', body: payload })).response.status, 403);
   const exported = await api(baseUrl, exportPath, agency, { method: 'POST', body: payload });

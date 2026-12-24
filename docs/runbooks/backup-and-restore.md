@@ -30,6 +30,20 @@ If it fails:
 - `cannot import a snapshot` or errors mentioning the pooler: use the direct connection string in `BACKUP_DATABASE_URL`.
 - Upload errors: see "Documents cannot be uploaded" in [common failures](common-failures.md); the local file is still valid.
 
+### GitHub Actions scheduler (optional)
+
+The repository includes a scheduled workflow at `.github/workflows/database-backup.yml`, set for 02:15 UTC. It is **disabled by default** and does not contact the database until explicitly enabled. It is an option when the Render plan does not include a scheduled-job service; it runs on GitHub-hosted runners and may use the repository's included Actions minutes.
+
+Before enabling it:
+
+1. Connect the repository to GitHub and protect the default branch. Restrict workflow and secret administration to trusted maintainers; enable MFA and review Actions permissions.
+2. Configure a **direct, non-pooled** database URL as the GitHub Actions secret `BACKUP_DATABASE_URL`.
+3. Configure the private backup bucket/container and the provider-specific GitHub Actions secrets/variables consumed by the workflow. Do not enable scheduled backups while storage is unconfigured: a backup copy on a temporary hosted runner is not a recovery strategy.
+4. Set the repository variable `PG_CLIENT_MAJOR` to the database server's major version (or a newer supported version), after checking `SHOW server_version;`.
+5. Run the workflow manually with its confirmation input, check the uploaded dump and manifest, and only then set repository variable `ENABLE_SCHEDULED_BACKUPS` to `true`.
+
+The workflow uses the PostgreSQL project's package repository to install the selected client. GitHub's scheduled events use UTC and can be delayed under load; use a provider-native scheduler when reliable execution time is essential. On the selected Render free plan, do not assume that Cron Jobs or a production backup schedule are included.
+
 ## Monthly restore drill
 
 1. Create an empty scratch database on a non-production branch (or in the Neon console):

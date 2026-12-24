@@ -1,8 +1,15 @@
 import { decryptEmailActionToken } from '../utils/emailActionTokens.js';
 
 export async function buildEmailActionMessage({ pool, tokenEncryptionKey, appBaseUrl, recipientEmail, notification }) {
-  let text = notification.message;
   const actionTokenId = notification.data?.authEmailTokenId;
+  if (!actionTokenId) {
+    return {
+      to: recipientEmail,
+      subject: 'VoyageHub notification',
+      text: `A new notification is available in your VoyageHub workspace.\n\n${new URL('/', appBaseUrl).toString()}`,
+    };
+  }
+  let text = notification.message;
   if (actionTokenId) {
     const action = await pool.query(
       'SELECT purpose, token_ciphertext, expires_at FROM auth_email_tokens WHERE id = $1 AND used_at IS NULL',

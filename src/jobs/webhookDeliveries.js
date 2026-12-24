@@ -27,7 +27,7 @@ async function disableFailingEndpoint(pool, endpointId, current) {
       await client.query(
         'INSERT INTO notifications (id, organization_id, event_type, title, message, data) VALUES ($1, $2, $3, $4, $5, $6)',
         [randomUUID(), endpoint.organization_id, 'webhook_endpoint_disabled', 'Webhook endpoint disabled',
-          `${endpoint.url} failed ${endpoint.consecutive_failures} times in a row. Fix the receiver, then re-enable it in Integrations.`,
+          `A webhook endpoint failed ${endpoint.consecutive_failures} times in a row. Review the receiver in Integrations before re-enabling it.`,
           JSON.stringify({ endpointId })],
       );
       await recordOrganizationEvent(client, { organizationId: endpoint.organization_id, actorUserId: null, action: 'webhook.disabled', details: { endpointId, reason: 'failing', consecutiveFailures: endpoint.consecutive_failures } });

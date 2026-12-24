@@ -9,6 +9,7 @@ Use these when something is wrong, or on the schedule below. Each runbook says w
 | [Common failures](common-failures.md) | Email, documents, scanning, workers or the database misbehave |
 | [Webhooks](webhooks.md) | A customer's webhooks fail, or an endpoint was disabled |
 | [Secrets and key rotation](secrets-and-key-rotation.md) | A secret is exposed, a staff member leaves, or a key must change |
+| [Load testing](load-testing.md) | Before launch, a traffic push, or after changes to matching, offers or the database plan |
 
 ## Schedule
 

@@ -3,7 +3,9 @@ import { operationRunKinds } from '../config/referenceData.js';
 
 function runDto(row) {
   if (!row) return null;
-  return { id: row.id, kind: row.kind, status: row.status, startedAt: row.started_at, finishedAt: row.finished_at, details: row.details, recordedBy: row.recorded_by };
+  const details = { ...row.details };
+  if (Object.hasOwn(details, 'error')) details.error = 'Operation failed. Check server configuration and the operations runbook.';
+  return { id: row.id, kind: row.kind, status: row.status, startedAt: row.started_at, finishedAt: row.finished_at, details, recordedBy: row.recorded_by };
 }
 
 export function registerOperationsAdminRoutes(router, pool) {

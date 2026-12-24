@@ -13,7 +13,7 @@ import { createRateLimiter } from '../utils/rateLimit.js';
 import { z } from 'zod';
 import { reportCategories, reportTargetTypes } from '../config/referenceData.js';
 import { resolveActiveDestinations, sellerProfileResponse } from '../services/destinations.js';
-import { findAudience, rerouteRequest, routeLabel, targetPublishedRequest } from '../services/routing.js';
+import { findAudience, rerouteRequest, routeLabel, routingDeclinePrefix, targetPublishedRequest } from '../services/routing.js';
 import { organizationIsActive } from '../services/organizationLifecycle.js';
 import { declineSchema, listNegotiations, loadOpenNegotiations, negotiationDto, negotiationSchema } from '../services/offerNegotiations.js';
 import { findConversation, sellerCanSeeRequest } from '../services/requestConversations.js';
@@ -21,6 +21,7 @@ import { loadAttachments } from '../services/marketplaceAttachments.js';
 import { convertMinorUnits, loadComparisonRates } from '../services/comparisonRates.js';
 import { createHotelRoomHold } from '../services/hotelRoomHolds.js';
 import { createAviatCrmItinerary } from '../services/aviatCrm.js';
+import { recordOrganizationEvent } from '../services/organizationAudit.js';
 
 const reportSchema = z.object({
   target_type: z.enum(reportTargetTypes.map((item) => item.value), { error: 'Choose what you are reporting.' }),
@@ -47,6 +48,10 @@ const offerLibrarySchema = z.object({
   library_type: z.enum(['draft', 'template']),
   name: z.string().trim().min(1).max(80),
   payload: z.record(z.string(), z.unknown()),
+});
+const requestTemplateSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  source_request_id: z.uuid(),
 });
 
 const groupTypes = valuesOf(groupTypeOptions);
@@ -364,6 +369,7 @@ function requestDto(row) {
     responseDeadline: row.response_deadline,
     deadline: row.response_deadline ? new Date(row.response_deadline).toLocaleDateString('en', { day: '2-digit', month: 'short' }) : '',
     status: row.status,
+    lifecycleStatus: requestLifecycleStatus(row),
     visibility: row.visibility,
     closedAt: row.closed_at ?? null,
     offers: Number(row.offer_count ?? 0),
@@ -383,6 +389,10 @@ function sellerRequestDto(row, offerLimit) {
   const offers = Number(row.offer_count ?? 0);
   return {
     ...requestDto(row),
+    agencyRating: {
+      count: Number(row.agency_rating_count ?? 0),
+      average: row.agency_rating_average == null ? null : Number(row.agency_rating_average),
+    },
     offerLimit,
     offerLimitReached: offers >= offerLimit,
     hasActiveOffer: Boolean(row.my_offer_id),
@@ -496,14 +506,31 @@ const aviatCrmExportSchema = z.object({
 
 // An award decision can be undone only while every award in it is still before booking confirmation.
 const agencyAwardColumns = `(SELECT MIN(a.created_at) FROM awards a WHERE a.request_id = r.id) AS awarded_at,
-  NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status <> 'awarded') AS award_undoable`;
+  NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status <> 'awarded') AS award_undoable,
+  (EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status = 'booked')
+    AND NOT EXISTS (SELECT 1 FROM awards a WHERE a.request_id = r.id AND a.status NOT IN ('booked', 'cancelled'))) AS all_awards_booked`;
 
-export function createMarketplaceRouter({ pool, storage = null, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = createAviatCrmItinerary }) {
+// Booked is derived from the awards so stored request statuses (and every query that checks them) stay unchanged.
+function requestLifecycleStatus(row) {
+  return row.status === 'awarded' && row.all_awards_booked ? 'booked' : row.status;
+}
+
+function sellerResponseStatus(row) {
+  if (row.has_active_offer) return 'offered';
+  if (row.declined_at) return row.system_removed ? 'removed' : 'declined';
+  return row.viewed_at ? 'viewed' : 'not_viewed';
+}
+
+export function createMarketplaceRouter({ pool, storage = null, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = createAviatCrmItinerary, marketplaceReadRateLimit = config.rateLimits.marketplaceRead }) {
   const router = Router();
   const reportLimiter = createRateLimiter(config.rateLimits.report, 'Too many reports. Try again later.');
+  const marketplaceReadLimiter = createRateLimiter(marketplaceReadRateLimit, 'Too many marketplace reads. Try again shortly.', {
+    keyGenerator: (request) => request.auth.organization_id,
+  });
   router.use((request, response, next) => loadSession(pool, request, response, next));
   router.use(requireMfaForPlatformAdmin);
   router.use((request, response, next) => requireActiveAccount(pool, request, response, next));
+  router.use((request, response, next) => request.method === 'GET' ? marketplaceReadLimiter(request, response, next) : next());
   router.use((request, response, next) => request.method === 'GET' ? next() : requireCsrf(request, response, next));
 
   router.get('/seller-profile', async (request, response, next) => {
@@ -811,6 +838,8 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
       const result = await pool.query(
         `SELECT r.*, o.name AS agency_name, o.verified_at IS NOT NULL AS agency_verified,
           t.match_type,
+          agency_rating.rating_count AS agency_rating_count,
+          agency_rating.rating_average AS agency_rating_average,
           (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', hp.id, 'name', hp.name) ORDER BY hp.name), '[]'::jsonb)
            FROM hotel_properties hp WHERE hp.id = ANY(t.matching_property_ids)) AS matching_properties,
           (SELECT COUNT(*) FROM offers f JOIN seller_profiles p ON p.organization_id = f.seller_organization_id
@@ -822,6 +851,13 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
          FROM request_targets t
          JOIN marketplace_requests r ON r.id = t.request_id
          JOIN organizations o ON o.id = r.agency_organization_id
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS rating_count, ROUND(AVG(review.rating)::numeric, 2) AS rating_average
+           FROM organization_reviews review
+           JOIN organizations reviewer ON reviewer.id = review.reviewer_organization_id
+           WHERE review.reviewee_organization_id = r.agency_organization_id
+             AND reviewer.business_type <> 'agency'
+         ) agency_rating ON TRUE
          LEFT JOIN LATERAL (SELECT f.id, f.status, f.confirmed_trip_version FROM offers f
            WHERE f.request_id = r.id AND f.seller_organization_id = t.seller_organization_id
              AND f.status IN ('submitted', 'shortlisted', 'accepted') LIMIT 1) mine ON TRUE
@@ -876,7 +912,145 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
       );
       if (!result.rowCount) return fail(response, 404, 'REQUEST_NOT_AVAILABLE', 'This request is not available to your organization.');
       const row = result.rows[0];
+      // Only the first open is recorded so the agency can tell whether a matched seller has looked at the request.
+      await pool.query(
+        'UPDATE request_targets SET viewed_at = NOW() WHERE request_id = $1 AND seller_organization_id = $2 AND viewed_at IS NULL',
+        [request.params.requestId, request.auth.organization_id],
+      );
       return response.json({ request: { ...row.seller_visible_snapshot, matchType: row.match_type ?? null, matchingProperties: row.matching_properties ?? [], tripChange: row.trip_version ? tripChangeDto(row) : null } });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.get('/requests/:requestId/seller-responses', async (request, response, next) => {
+    if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Seller responses are only available to the requesting agency.');
+    if (!uuidPattern.test(request.params.requestId)) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
+    try {
+      const owned = await pool.query(
+        'SELECT id, status, response_deadline FROM marketplace_requests WHERE id = $1 AND agency_organization_id = $2',
+        [request.params.requestId, request.auth.organization_id],
+      );
+      if (!owned.rowCount) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
+      // Decline text stays private to the seller; only verified sellers are listed.
+      const result = await pool.query(
+        `SELECT seller.id, seller.name, seller.business_type, t.match_type, t.matched_at, t.viewed_at, t.declined_at,
+                (t.declined_at IS NOT NULL AND t.decline_reason LIKE $3) AS system_removed,
+                EXISTS (SELECT 1 FROM offers f WHERE f.request_id = t.request_id AND f.seller_organization_id = t.seller_organization_id
+                  AND f.status IN ('submitted', 'shortlisted', 'accepted')) AS has_active_offer
+         FROM request_targets t
+         JOIN organizations seller ON seller.id = t.seller_organization_id
+         JOIN seller_profiles profile ON profile.organization_id = seller.id AND profile.verification_status = 'approved'
+         WHERE t.request_id = $1
+           AND EXISTS (SELECT 1 FROM marketplace_requests r WHERE r.id = t.request_id AND r.agency_organization_id = $2)
+         ORDER BY seller.name`,
+        [request.params.requestId, request.auth.organization_id, `${routingDeclinePrefix}%`],
+      );
+      const sellers = result.rows.map((row) => ({
+        organizationId: row.id,
+        name: row.name,
+        type: row.business_type,
+        matchType: row.match_type ?? null,
+        matchedAt: row.matched_at,
+        viewedAt: row.viewed_at ?? null,
+        declinedAt: row.system_removed ? null : row.declined_at ?? null,
+        responseStatus: sellerResponseStatus(row),
+      }));
+      const summary = { matched: 0, viewed: 0, offered: 0, declined: 0, notViewed: 0 };
+      for (const seller of sellers) {
+        if (seller.responseStatus === 'removed') continue;
+        summary.matched += 1;
+        if (seller.responseStatus === 'offered') summary.offered += 1;
+        else if (seller.responseStatus === 'declined') summary.declined += 1;
+        else if (seller.responseStatus === 'viewed') summary.viewed += 1;
+        else summary.notViewed += 1;
+      }
+      return response.json({ responseDeadline: owned.rows[0].response_deadline, status: owned.rows[0].status, summary, sellers });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.get('/request-templates', async (request, response, next) => {
+    if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can access request templates.');
+    try {
+      const result = await pool.query(
+        'SELECT id, name, payload, created_at, updated_at FROM agency_request_templates WHERE organization_id = $1 ORDER BY name',
+        [request.auth.organization_id],
+      );
+      return response.json({ templates: result.rows.map((row) => ({ id: row.id, name: row.name, payload: row.payload, createdAt: row.created_at, updatedAt: row.updated_at })) });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.post('/request-templates', requireCapability(capabilities.requestWrite), async (request, response, next) => {
+    if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can save request templates.');
+    const input = parseWith(requestTemplateSchema, request.body);
+    if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);
+    try {
+      const exists = await pool.query(
+        'SELECT 1 FROM agency_request_templates WHERE organization_id = $1 AND LOWER(name) = LOWER($2)',
+        [request.auth.organization_id, input.data.name],
+      );
+      if (exists.rowCount) return fail(response, 409, 'REQUEST_TEMPLATE_NAME_EXISTS', 'A template with this name already exists.');
+      const source = await pool.query(
+        `SELECT r.* FROM marketplace_requests r
+         WHERE r.id = $1 AND r.agency_organization_id = $2`,
+        [input.data.source_request_id, request.auth.organization_id],
+      );
+      if (!source.rowCount) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
+      const stops = await pool.query(
+        `SELECT d.name, rd.nights FROM request_destinations rd
+         JOIN destinations d ON d.id = rd.destination_id
+         WHERE rd.request_id = $1 ORDER BY rd.sequence`,
+        [source.rows[0].id],
+      );
+      const row = source.rows[0];
+      const payload = {
+        requirement_type: row.requirement_type,
+        destinations: stops.rows.map((stop) => ({ name: stop.name, nights: stop.nights })),
+        date_mode: row.travel_month ? 'month' : 'exact',
+        travel_start_date: null,
+        travel_end_date: null,
+        travel_month: null,
+        nights: row.nights,
+        adults: row.adults,
+        children: row.children,
+        infants: row.infants,
+        child_ages: row.child_ages ?? [],
+        special_requests: row.special_requests,
+        group_type: row.group_type,
+        hotel_category: row.hotel_category,
+        room_count: row.room_count,
+        meal_plan: row.meal_plan,
+        services: row.services,
+        budget_min_minor: row.budget_min_minor == null ? null : Number(row.budget_min_minor),
+        budget_max_minor: row.budget_max_minor == null ? null : Number(row.budget_max_minor),
+        budget_currency: row.budget_currency,
+      };
+      const result = await pool.query(
+        `INSERT INTO agency_request_templates (id, organization_id, name, payload)
+         VALUES ($1, $2, $3, $4) RETURNING id, name, payload, created_at, updated_at`,
+        [randomUUID(), request.auth.organization_id, input.data.name, JSON.stringify(payload)],
+      );
+      const template = result.rows[0];
+      return response.status(201).json({ template: { id: template.id, name: template.name, payload: template.payload, createdAt: template.created_at, updatedAt: template.updated_at } });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  router.delete('/request-templates/:templateId', requireCapability(capabilities.requestWrite), async (request, response, next) => {
+    if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can delete request templates.');
+    if (!uuidPattern.test(request.params.templateId)) return fail(response, 404, 'REQUEST_TEMPLATE_NOT_FOUND', 'Template was not found.');
+    try {
+      const result = await pool.query(
+        'DELETE FROM agency_request_templates WHERE id = $1 AND organization_id = $2',
+        [request.params.templateId, request.auth.organization_id],
+      );
+      if (!result.rowCount) return fail(response, 404, 'REQUEST_TEMPLATE_NOT_FOUND', 'Template was not found.');
+      return response.status(204).end();
     } catch (error) {
       return next(error);
     }
@@ -1298,6 +1472,7 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
          WHERE request_id = $1 AND status IN ('submitted', 'shortlisted')`,
         [row.id, input.data.note ?? 'Request cancelled by the agency.'],
       );
+      await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'request.cancelled', details: { requestId: row.id, requestCode: row.request_code, previousStatus: row.status } });
       await client.query('COMMIT');
       return response.json({ requestId: row.id, requestCode: row.request_code, status: 'cancelled' });
     } catch (error) {
@@ -2245,6 +2420,12 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
           await notify(client, outcome.seller_organization_id, 'offer_not_selected', 'Offer not selected', notSelectedReason ? `${summary} / Reason: ${notSelectedReason}` : summary, { requestId, requestCode, awardId: null, offerId: null, offerOptionId: null });
         }
       }
+      await recordOrganizationEvent(client, {
+        organizationId: request.auth.organization_id,
+        actorUserId: request.auth.user_id,
+        action: 'request.awarded',
+        details: { requestId, requestCode, awards: winners.map((winner) => ({ awardId: winner.id, offerId: winner.offer.id, offerOptionId: winner.optionId, sellerOrganizationId: winner.offer.seller_organization_id })), notSelectedOffers: outcomes.rows.length - winners.length },
+      });
       await client.query('COMMIT');
       const awards = winners.map((winner) => ({ id: winner.id, requestId, offerId: winner.offer.id, offerOptionId: winner.optionId, optionLabel: winner.optionLabel, sellerOrganizationId: winner.offer.seller_organization_id, status: 'awarded', roomHoldExpiresAt: winner.roomHold?.expires_at ?? null }));
       return response.status(201).json({ award: awards[0], awards, undoUntil: new Date(Date.now() + config.awards.undoWindowMs).toISOString() });
@@ -2298,6 +2479,12 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
       for (const offer of restored.rows) {
         await notify(client, offer.seller_organization_id, 'award_undone', 'Agency reopened its decision', `${requestCode} / ${destination} / The award was undone and your offer is active again.${input.data.reason ? ` Reason: ${input.data.reason}` : ''}`, { requestId, requestCode });
       }
+      await recordOrganizationEvent(client, {
+        organizationId: request.auth.organization_id,
+        actorUserId: request.auth.user_id,
+        action: 'request.award_undone',
+        details: { requestId, requestCode, awardIds: awards.rows.map((award) => award.id), status: reopened ? 'open' : 'closed', restoredOffers: restored.rowCount },
+      });
       await client.query('COMMIT');
       return response.json({ requestId, status: reopened ? 'open' : 'closed', restoredOffers: restored.rowCount });
     } catch (error) {

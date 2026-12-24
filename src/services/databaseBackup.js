@@ -6,7 +6,12 @@ import { join } from 'node:path';
 
 // Libpq reads these instead of command-line arguments, so the password never appears in the process list.
 export function pgEnvironment(connectionString) {
-  const url = new URL(connectionString);
+  let url;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    throw new Error('Database URL is invalid. Check the server environment configuration.');
+  }
   if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw new Error('Database URL must start with postgresql://.');
   const env = {
     PGHOST: url.hostname,
@@ -48,7 +53,7 @@ export function runPgTool(tool, args, { connectionString, binDirectory = null })
       : error));
     child.on('close', (code) => code === 0
       ? resolve({ stdout, stderr })
-      : reject(new Error(`${tool} exited with code ${code}: ${stderr.trim().split('\n').slice(-5).join(' | ')}`)));
+      : reject(new Error(`${tool} exited with code ${code}. Check database connectivity and server configuration.`)));
   });
 }
 
