@@ -25,6 +25,9 @@ export async function anonymizeUser(client, userId) {
   await client.query('DELETE FROM mfa_login_challenges WHERE user_id = $1', [userId]);
   await client.query('DELETE FROM auth_email_tokens WHERE user_id = $1', [userId]);
   await client.query('DELETE FROM notification_outbox WHERE recipient_user_id = $1', [userId]);
+  // The user row is kept (anonymized), so ON DELETE CASCADE never clears the WhatsApp number and alert choices.
+  await client.query('DELETE FROM user_whatsapp_alert_types WHERE user_id = $1', [userId]);
+  await client.query('DELETE FROM user_whatsapp_contacts WHERE user_id = $1', [userId]);
   await client.query(
     `UPDATE organization_invitations SET email = $2, revoked_at = COALESCE(revoked_at, NOW())
       WHERE lower(email) = lower($1) OR accepted_user_id = $3`,

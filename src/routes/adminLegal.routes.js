@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { legalDocumentTypes } from '../config/referenceData.js';
-import { legalDocumentDto } from '../services/legal.js';
+import { invalidateLegalDocumentsCache, legalDocumentDto } from '../services/legal.js';
 import { parseWith } from '../utils/validation.js';
 import { requireCsrf } from './auth.routes.js';
 import { randomUUID } from 'node:crypto';
@@ -45,6 +45,7 @@ export function registerLegalAdminRoutes(router, pool) {
         [randomUUID(), input.data.document_type, Number(latest.rows[0].version) + 1, input.data.title, input.data.body, input.data.change_summary, request.auth.user_id],
       );
       await client.query('COMMIT');
+      invalidateLegalDocumentsCache();
       return response.status(201).json({ document: legalDocumentDto(inserted.rows[0], { includeBody: true }) });
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});

@@ -59,14 +59,14 @@ export function createNotificationRouter({ pool }) {
     const requestedLimit = Number(request.query.limit ?? 50);
     const limit = Number.isInteger(requestedLimit) ? Math.max(1, Math.min(requestedLimit, 100)) : 50;
     try {
-      const result = await pool.query(
+      // The page and the unread count are independent reads, so they run in parallel.
+      const [result, unread] = await Promise.all([pool.query(
         `SELECT id, event_type, title, message, data, read_at, created_at
          FROM notifications WHERE organization_id = $1 AND event_type NOT IN ('email_verification', 'password_recovery')
            AND COALESCE((SELECT in_app_enabled FROM user_notification_preferences WHERE user_id = $3), TRUE)
          ORDER BY created_at DESC LIMIT $2`,
         [request.auth.organization_id, limit, request.auth.user_id],
-      );
-      const unread = await pool.query("SELECT COUNT(*) AS count FROM notifications WHERE organization_id = $1 AND read_at IS NULL AND event_type NOT IN ('email_verification', 'password_recovery') AND COALESCE((SELECT in_app_enabled FROM user_notification_preferences WHERE user_id = $2), TRUE)", [request.auth.organization_id, request.auth.user_id]);
+      ), pool.query("SELECT COUNT(*) AS count FROM notifications WHERE organization_id = $1 AND read_at IS NULL AND event_type NOT IN ('email_verification', 'password_recovery') AND COALESCE((SELECT in_app_enabled FROM user_notification_preferences WHERE user_id = $2), TRUE)", [request.auth.organization_id, request.auth.user_id])]);
       return response.json({ unreadCount: Number(unread.rows[0].count), notifications: result.rows.map((item) => ({ id: item.id, type: item.event_type, title: item.title, message: item.message, data: item.data, readAt: item.read_at, createdAt: item.created_at })) });
     } catch (error) {
       return next(error);

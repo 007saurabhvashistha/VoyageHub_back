@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { loadSession, requireActiveAccount, requireCsrf, requireMfaForPlatformAdmin } from './auth.routes.js';
-import { bookingRatingScale } from '../config/referenceData.js';
+import { bookingRatingScale, capabilities } from '../config/referenceData.js';
+import { requireCapability } from '../services/permissions.js';
 import { parseWith } from '../utils/validation.js';
 import { registerWrittenReviewRoutes } from './writtenReviews.routes.js';
 
@@ -111,7 +112,7 @@ export function createTrustRouter({ pool }) {
     }
   });
 
-  router.post('/bookings/:awardId/reviews', async (request, response, next) => {
+  router.post('/bookings/:awardId/reviews', requireCapability(capabilities.bookingManage), async (request, response, next) => {
     const input = parseWith(ratingSchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);
     try {
@@ -153,7 +154,7 @@ export function createTrustRouter({ pool }) {
     }
   });
 
-  router.post('/bookings/:awardId/disputes', async (request, response, next) => {
+  router.post('/bookings/:awardId/disputes', requireCapability(capabilities.bookingManage), async (request, response, next) => {
     const input = parseWith(disputeSchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);
     try {
@@ -193,7 +194,7 @@ export function createTrustRouter({ pool }) {
     }
   });
 
-  router.post('/disputes/:disputeId/evidence', async (request, response, next) => {
+  router.post('/disputes/:disputeId/evidence', requireCapability(capabilities.bookingManage), async (request, response, next) => {
     if (!uuidSchema.safeParse(request.params.disputeId).success) return fail(response, 404, 'DISPUTE_NOT_FOUND', 'Dispute was not found.');
     const input = parseWith(evidenceSchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);

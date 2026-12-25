@@ -4,7 +4,8 @@ import { config, countryList, currencyList, isCountryCode } from '../config/inde
 import { agencyVerificationStatuses, alertDeliveryModes, bookingChangeStatuses, bookingChangeTypes, bookingRatingScale, bookingStatuses, businessTypes, comparisonLabels, coverageModes, destinationKinds, destinationParentKinds, documentScanStatuses, groupTypes, guestAccessActions, hotelCategories, hotelFacilities, hotelOwnershipCheckStatuses, hotelPropertyStatuses, hotelRoomHoldStatuses, legalDocumentTypes, matchTypes, mealPlans, memberRoles, negotiationKinds, negotiationStatuses, offerInclusions, offerLineItemTypes, operationRunKinds, ownershipProofTypes, reportCategories, reportTargetTypes, requestVisibilities, requirementTypes, serviceTypes, travellerTypes, verificationDocumentTypes, webhookDeliveryStatuses, webhookEventTypes } from '../config/referenceData.js';
 import { destinationDto, listChildren, listCountryRoots, loadLevelLabels, searchDestinations } from '../services/destinations.js';
 import { propertyDestinationKinds } from '../services/hotelProperties.js';
-import { getMaxOffersPerRequest, getSetting } from '../services/platformSettings.js';
+import { getSetting, getSettings } from '../services/platformSettings.js';
+import { cachedRead } from '../services/readCache.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
 import { parseWith } from '../utils/validation.js';
 
@@ -92,11 +93,15 @@ export function createReferenceDataRouter({ pool, cookieName }) {
   router.get('/destination-countries', searchLimiter, async (_request, response, next) => {
     if (!pool) return response.status(503).json({ error: { code: 'DATABASE_NOT_CONFIGURED', message: 'Destination data is unavailable.' } });
     try {
-      let codes = await getSetting(pool, 'destination_countries');
-      if (!codes.length) codes = (await pool.query("SELECT country_code FROM destinations WHERE kind = 'country' AND active ORDER BY name")).rows.map((row) => row.country_code);
-      const [roots, labels] = [await listCountryRoots(pool, codes), await loadLevelLabels(pool, codes)];
+      // Same for every caller and changed only by destination admin work, so it is cached per process.
+      const countries = await cachedRead(pool, 'destinations', 'destination-countries', async () => {
+        let codes = await getSetting(pool, 'destination_countries');
+        if (!codes.length) codes = (await pool.query("SELECT country_code FROM destinations WHERE kind = 'country' AND active ORDER BY name")).rows.map((row) => row.country_code);
+        const [roots, labels] = await Promise.all([listCountryRoots(pool, codes), loadLevelLabels(pool, codes)]);
+        return roots.map((row) => ({ ...destinationDto(row), levels: labels.find((item) => item.countryCode === row.country_code)?.levels ?? [] }));
+      });
       response.set('cache-control', 'private, max-age=300');
-      return response.json({ countries: roots.map((row) => ({ ...destinationDto(row), levels: labels.find((item) => item.countryCode === row.country_code)?.levels ?? [] })) });
+      return response.json({ countries });
     } catch (error) {
       return next(error);
     }
@@ -116,18 +121,24 @@ export function createReferenceDataRouter({ pool, cookieName }) {
 
   router.get('/', async (_request, response, next) => {
     try {
-      const maxOffersPerRequest = pool ? await getMaxOffersPerRequest(pool) : null;
+      // One settings query instead of one per setting (none while the settings cache is warm).
+      const settings = pool ? await getSettings(pool, [
+        'max_offers_per_request', 'monetization_subscriptions_enabled', 'monetization_credits_enabled', 'monetization_commission_enabled',
+        'monetization_featured_listings_enabled', 'max_request_destinations', 'hotel_lead_allowed_destination_kinds',
+        'max_offers_per_hotel_org_per_request', 'max_hotel_properties_per_organization',
+      ]) : null;
+      const maxOffersPerRequest = pool ? settings.max_offers_per_request : null;
       const monetization = pool ? {
-        subscriptions: await getSetting(pool, 'monetization_subscriptions_enabled'),
-        credits: await getSetting(pool, 'monetization_credits_enabled'),
-        commission: await getSetting(pool, 'monetization_commission_enabled'),
-        featuredListings: await getSetting(pool, 'monetization_featured_listings_enabled'),
+        subscriptions: settings.monetization_subscriptions_enabled,
+        credits: settings.monetization_credits_enabled,
+        commission: settings.monetization_commission_enabled,
+        featuredListings: settings.monetization_featured_listings_enabled,
       } : { subscriptions: false, credits: false, commission: false, featuredListings: false };
       const routingLimits = pool ? {
-        maxRequestDestinations: await getSetting(pool, 'max_request_destinations'),
-        hotelLeadAllowedDestinationKinds: await getSetting(pool, 'hotel_lead_allowed_destination_kinds'),
-        maxOffersPerHotelOrgPerRequest: await getSetting(pool, 'max_offers_per_hotel_org_per_request'),
-        maxHotelPropertiesPerOrganization: await getSetting(pool, 'max_hotel_properties_per_organization'),
+        maxRequestDestinations: settings.max_request_destinations,
+        hotelLeadAllowedDestinationKinds: settings.hotel_lead_allowed_destination_kinds,
+        maxOffersPerHotelOrgPerRequest: settings.max_offers_per_hotel_org_per_request,
+        maxHotelPropertiesPerOrganization: settings.max_hotel_properties_per_organization,
           maxHotelPropertyPhotos: config.hotels.maxPropertyPhotos,
           maxHotelRoomTypes: config.hotels.maxRoomTypes,
       } : {};

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { config, isCountryCode } from '../config/index.js';
 import { destinationKinds } from '../config/referenceData.js';
+import { cachedRead, invalidateReadCache, readCacheEnabled } from './readCache.js';
 
 const nonCountryKinds = destinationKinds.filter((kind) => kind.value !== 'country');
 
@@ -223,10 +224,40 @@ export function settingErrorMessage(key) {
   return `${definition.label} must be a whole number from ${definition.min} to ${definition.max}.`;
 }
 
-export async function getSetting(db, key) {
-  const result = await db.query('SELECT setting_value FROM platform_settings WHERE setting_key = $1', [key]);
-  const parsed = settingSchema(key).safeParse(result.rows[0]?.setting_value);
+function parsedSetting(key, storedValue) {
+  const parsed = settingSchema(key).safeParse(storedValue);
   return parsed.success ? parsed.data : platformSettingDefinitions[key].defaultValue();
+}
+
+// All stored settings in one query; cached per process when the pool has the read cache enabled.
+function storedSettings(db) {
+  return cachedRead(db, 'platform_settings', 'all', async () => {
+    const result = await db.query('SELECT setting_key, setting_value FROM platform_settings');
+    return new Map(result.rows.map((row) => [row.setting_key, row.setting_value]));
+  });
+}
+
+export async function getSetting(db, key) {
+  if (readCacheEnabled(db)) return parsedSetting(key, (await storedSettings(db)).get(key));
+  const result = await db.query('SELECT setting_value FROM platform_settings WHERE setting_key = $1', [key]);
+  return parsedSetting(key, result.rows[0]?.setting_value);
+}
+
+// Several settings with one query (or none when cached), keyed like the input.
+export async function getSettings(db, keys) {
+  let stored;
+  if (readCacheEnabled(db)) {
+    stored = await storedSettings(db);
+  } else {
+    const result = await db.query('SELECT setting_key, setting_value FROM platform_settings WHERE setting_key = ANY($1::text[])', [keys]);
+    stored = new Map(result.rows.map((row) => [row.setting_key, row.setting_value]));
+  }
+  return Object.fromEntries(keys.map((key) => [key, parsedSetting(key, stored.get(key))]));
+}
+
+// Call after the transaction that changed settings commits.
+export function invalidatePlatformSettingsCache() {
+  invalidateReadCache('platform_settings', 'destinations');
 }
 
 export async function getMaxOffersPerRequest(db) {
@@ -268,4 +299,6 @@ export async function updateSetting(client, key, value, userId) {
      VALUES ($1, $2, $3::jsonb, $4::jsonb, $5)`,
     [randomUUID(), key, previous.rowCount ? JSON.stringify(previous.rows[0].setting_value) : null, JSON.stringify(value), userId],
   );
+  // The caller invalidates again after COMMIT; this covers readers that start before then.
+  invalidatePlatformSettingsCache();
 }

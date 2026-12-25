@@ -56,7 +56,7 @@ export function cors({ allowedOrigins = [] } = {}) {
   };
 }
 
-export function accessLog(logger) {
+export function accessLog(logger, { queryCount = false } = {}) {
   return (request, response, next) => {
     const started = process.hrtime.bigint();
     response.on('finish', () => {
@@ -68,6 +68,9 @@ export function accessLog(logger) {
         path: request.originalUrl.split('?')[0],
         status: response.statusCode,
         durationMs: Math.round(durationMs),
+        // Set by requestMetrics(): time spent waiting on the database and, when enabled, the query count.
+        ...(request.metrics ? { dbMs: Math.round(request.metrics.dbMs * 10) / 10 } : {}),
+        ...(request.metrics && queryCount ? { dbQueries: request.metrics.dbQueries } : {}),
       });
     });
     next();
@@ -120,7 +123,7 @@ export function applyHttpSecurity(app, { allowedOrigins = [], trustedProxies = [
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Request-Id', 'X-Requested-With'],
-    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After'],
+    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After', 'Server-Timing'],
   }));
 }
 

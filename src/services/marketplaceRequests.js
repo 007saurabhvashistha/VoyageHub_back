@@ -259,6 +259,9 @@ export function sellerRequestDto(row, offerLimit) {
   const offers = Number(row.offer_count ?? 0);
   return {
     ...requestDto(row),
+    // The agency's CRM reference and import time are its internal data, not part of the brief sellers quote on.
+    externalReference: undefined,
+    importedAt: undefined,
     agencyRating: {
       count: Number(row.agency_rating_count ?? 0),
       average: row.agency_rating_average == null ? null : Number(row.agency_rating_average),

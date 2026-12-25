@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { loadSession, requireActiveAccount, requireCsrf, requireMfaForPlatformAdmin } from './auth.routes.js';
-import { listSettings, platformSettingDefinitions, settingErrorMessage, settingSchema, updateSetting } from '../services/platformSettings.js';
+import { invalidatePlatformSettingsCache, listSettings, platformSettingDefinitions, settingErrorMessage, settingSchema, updateSetting } from '../services/platformSettings.js';
 import { retargetSeller } from '../services/routing.js';
 import { registerHotelPropertyAdminRoutes } from './adminHotelProperties.routes.js';
 import { registerModerationRoutes } from './moderation.routes.js';
@@ -341,6 +341,7 @@ export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey
       await client.query('BEGIN');
       await updateSetting(client, key, parsed.data, request.auth.user_id);
       await client.query('COMMIT');
+      invalidatePlatformSettingsCache();
       return response.json({ settings: await listSettings(client) });
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});

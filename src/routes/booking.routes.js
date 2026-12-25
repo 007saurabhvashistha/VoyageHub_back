@@ -10,7 +10,7 @@ import { bookHotelRoomHold, confirmHotelRoomHold, createHotelRoomHold, moveHotel
 import { recordOrganizationEvent } from '../services/organizationAudit.js';
 import { organizationIsActive } from '../services/organizationLifecycle.js';
 import { requireCapability } from '../services/permissions.js';
-import { getSetting } from '../services/platformSettings.js';
+import { getSettings } from '../services/platformSettings.js';
 import { detectAllowedFileType, displayFilename, downloadDisposition, sha256Hex } from '../services/verificationDocuments.js';
 import { containsContactDetails } from '../utils/contactDetails.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
@@ -108,10 +108,8 @@ async function loadBooking(db, awardId, organizationId, { lock = false } = {}) {
 }
 
 async function guestDataSettings(db) {
-  return {
-    sellerAccessDays: await getSetting(db, 'guest_data_seller_access_days'),
-    retentionDays: await getSetting(db, 'guest_data_retention_days'),
-  };
+  const settings = await getSettings(db, ['guest_data_seller_access_days', 'guest_data_retention_days']);
+  return { sellerAccessDays: settings.guest_data_seller_access_days, retentionDays: settings.guest_data_retention_days };
 }
 
 function bookingFacts(row) {
@@ -229,20 +227,21 @@ export function createBookingRouter({ pool, storage = null, guestDataEncryptionK
     : fail(response, 503, 'GUEST_DATA_ENCRYPTION_NOT_CONFIGURED', 'Guest details are unavailable until guest-data encryption is configured for this platform.');
 
   async function bookingResponse(awardId, organizationId) {
-    const row = await loadBooking(pool, awardId, organizationId);
-    const settings = await guestDataSettings(pool);
-    const vouchers = await pool.query('SELECT * FROM booking_vouchers WHERE award_id = $1 ORDER BY created_at DESC', [awardId]);
-    const changes = await loadBookingChanges(pool, [awardId], organizationId);
+    const [row, settings, vouchers, changes] = await Promise.all([
+      loadBooking(pool, awardId, organizationId),
+      guestDataSettings(pool),
+      pool.query('SELECT * FROM booking_vouchers WHERE award_id = $1 ORDER BY created_at DESC', [awardId]),
+      loadBookingChanges(pool, [awardId], organizationId),
+    ]);
     return { ...bookingDto(row, organizationId, settings), vouchers: vouchers.rows.map(voucherDto), changes: changes.get(awardId) ?? [] };
   }
 
   router.get('/', async (request, response, next) => {
     try {
-      const settings = await guestDataSettings(pool);
-      const result = await pool.query(
+      const [settings, result] = await Promise.all([guestDataSettings(pool), pool.query(
         `${bookingSelect} WHERE a.agency_organization_id = $1 OR a.seller_organization_id = $1 ORDER BY a.created_at DESC LIMIT 200`,
         [request.auth.organization_id],
-      );
+      )]);
       const changes = await loadBookingChanges(pool, result.rows.map((row) => row.id), request.auth.organization_id);
       return response.json({ bookings: result.rows.map((row) => ({ ...bookingDto(row, request.auth.organization_id, settings), changes: changes.get(row.id) ?? [] })) });
     } catch (error) {

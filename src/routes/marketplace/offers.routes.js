@@ -33,18 +33,19 @@ export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItin
         [request.params.requestId, matchFilter],
       );
       const sellerOrgIds = [...new Set(result.rows.map((row) => row.seller_organization_id))];
-      const reviewsResult = sellerOrgIds.length ? await pool.query(
+      const [reviewsResult, parts, rates] = await Promise.all([sellerOrgIds.length ? pool.query(
         `SELECT reviewee_organization_id, AVG(rating)::numeric(3, 2) AS rating_avg, COUNT(*)::int AS rating_cnt
          FROM organization_reviews
          WHERE reviewee_organization_id = ANY($1::uuid[])
          GROUP BY reviewee_organization_id`,
         [sellerOrgIds],
-      ) : { rows: [] };
+      ) : { rows: [] },
+      loadOfferParts(pool, result.rows.map((row) => row.id)),
+      loadComparisonRates(pool, result.rows.map((offer) => offer.currency), { quoteCurrency: config.defaultCurrency, fetchImpl: comparisonRateFetch }),
+      ]);
       const ratingStats = new Map(reviewsResult.rows.map((row) => [row.reviewee_organization_id, { average: Number(row.rating_avg), count: Number(row.rating_cnt) }]));
 
-      const parts = await loadOfferParts(pool, result.rows.map((row) => row.id));
       const comparisonCurrency = config.defaultCurrency;
-      const rates = await loadComparisonRates(pool, result.rows.map((offer) => offer.currency), { quoteCurrency: comparisonCurrency, fetchImpl: comparisonRateFetch });
       const offers = result.rows.map((offer) => {
         const dto = offerDto(offer, { ...parts(offer.id), request: ownedRequest.rows[0], sellerName: offer.seller_name });
         const exchangeRate = rates.get(offer.currency);

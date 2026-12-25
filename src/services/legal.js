@@ -1,4 +1,5 @@
 import { legalDocumentTypes } from '../config/referenceData.js';
+import { cachedRead, invalidateReadCache } from './readCache.js';
 
 const acceptanceByType = new Map(legalDocumentTypes.map((type) => [type.value, type.acceptance]));
 
@@ -19,12 +20,21 @@ export function legalDocumentDto(row, { includeBody = false } = {}) {
   };
 }
 
+// Checked on every signed-in request (pending acceptances), so it is cached per process when the pool
+// has the read cache enabled; publishing a document invalidates it.
 export async function currentLegalDocuments(db, { includeBody = false } = {}) {
-  const result = await db.query(
-    `SELECT DISTINCT ON (document_type) id, document_type, version, title, change_summary, published_at${includeBody ? ', body' : ''}
-     FROM legal_documents ORDER BY document_type, version DESC`,
-  );
-  return result.rows;
+  const rows = await cachedRead(db, 'legal_documents', includeBody ? 'with-body' : 'summary', async () => {
+    const result = await db.query(
+      `SELECT DISTINCT ON (document_type) id, document_type, version, title, change_summary, published_at${includeBody ? ', body' : ''}
+       FROM legal_documents ORDER BY document_type, version DESC`,
+    );
+    return result.rows;
+  });
+  return rows.map((row) => ({ ...row }));
+}
+
+export function invalidateLegalDocumentsCache() {
+  invalidateReadCache('legal_documents');
 }
 
 export async function pendingLegalDocuments(db, userId, accessRole) {

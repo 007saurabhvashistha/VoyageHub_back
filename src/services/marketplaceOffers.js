@@ -45,10 +45,13 @@ export function offerDto(row, { lineItems = [], options = [], attachments = [], 
 
 // Line items, alternative options, attachments and the open negotiation per offer id; read one after the other so a single client is safe.
 export async function loadOfferParts(db, offerIds) {
-  const lineItems = await loadLineItems(db, offerIds);
-  const options = await loadOptions(db, offerIds);
-  const attachments = await loadAttachments(db, 'offer', offerIds);
-  const negotiations = await loadOpenNegotiations(db, offerIds);
+  // Independent reads; on a transaction client they still run one after another on that connection.
+  const [lineItems, options, attachments, negotiations] = await Promise.all([
+    loadLineItems(db, offerIds),
+    loadOptions(db, offerIds),
+    loadAttachments(db, 'offer', offerIds),
+    loadOpenNegotiations(db, offerIds),
+  ]);
   return (offerId) => ({ lineItems: lineItems.get(offerId), options: options.get(offerId), attachments: attachments.get(offerId), openNegotiation: negotiations.get(offerId) ?? null });
 }
 

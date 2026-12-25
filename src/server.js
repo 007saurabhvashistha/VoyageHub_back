@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { createDatabase } from './db/connect.js';
+import { apiPoolOptions, createDatabase } from './db/connect.js';
+import { enableReadCache, readCacheTtlFromEnv } from './services/readCache.js';
 import { createApp } from './app.js';
 import { startNotificationOutboxWorker } from './jobs/notificationOutbox.js';
 import { startRequestDeadlineWorker } from './jobs/requestDeadlines.js';
@@ -48,8 +49,10 @@ const whatsappSettings = loadWhatsAppConfig();
 const whatsappClient = createWhatsAppClient(whatsappSettings);
 const whatsapp = { settings: whatsappSettings, client: whatsappClient };
 const port = config.port;
-const database = await createDatabase();
+const database = await createDatabase({ poolOptions: apiPoolOptions() });
 const { pool } = database;
+// Settings, current legal documents and destination pickers are cached per process (READ_CACHE_TTL_MS, 0 = off).
+enableReadCache(pool, { ttlMs: readCacheTtlFromEnv() });
 
 const schema = await pool.query("SELECT to_regclass('public.schema_migrations') AS ledger").catch(() => null);
 if (!schema?.rows[0]?.ledger) {
@@ -119,6 +122,15 @@ const server = app.listen(port, '0.0.0.0', () => {
     corsOrigins: allowedOrigins.length ? allowedOrigins : 'same-origin proxy only',
   });
 });
+// Keep-alive must outlast the load balancer's idle timeout (60 s on most platforms), and headersTimeout
+// must exceed keepAliveTimeout. requestTimeout bounds how long a client may take to send a request.
+const httpTimeout = (name, fallback) => {
+  const value = Number(process.env[name] ?? fallback);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+};
+server.keepAliveTimeout = httpTimeout('HTTP_KEEP_ALIVE_TIMEOUT_MS', 65000);
+server.headersTimeout = Math.max(httpTimeout('HTTP_HEADERS_TIMEOUT_MS', 66000), server.keepAliveTimeout + 1000);
+server.requestTimeout = httpTimeout('HTTP_REQUEST_TIMEOUT_MS', 120000);
 server.on('error', (error) => {
   logger.error('api_listen_failed', { port, error });
   process.exit(1);

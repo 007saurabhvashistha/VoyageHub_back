@@ -53,9 +53,12 @@ export function registerRequestQueryRoutes(router, { pool }) {
          ORDER BY r.response_deadline ASC`,
         [request.auth.organization_id],
       );
-      const offerLimit = await getMaxOffersPerRequest(pool);
-      const negotiations = await loadOpenNegotiations(pool, result.rows.map((row) => row.my_offer_id).filter(Boolean));
-      return response.json({ requests: (await withStops(pool, result.rows)).map((row) => ({ ...sellerRequestDto(row, offerLimit), openNegotiation: negotiations.get(row.my_offer_id) ?? null })) });
+      const [offerLimit, negotiations, rowsWithStops] = await Promise.all([
+        getMaxOffersPerRequest(pool),
+        loadOpenNegotiations(pool, result.rows.map((row) => row.my_offer_id).filter(Boolean)),
+        withStops(pool, result.rows),
+      ]);
+      return response.json({ requests: rowsWithStops.map((row) => ({ ...sellerRequestDto(row, offerLimit), openNegotiation: negotiations.get(row.my_offer_id) ?? null })) });
     } catch (error) {
       return next(error);
     }
@@ -73,14 +76,16 @@ export function registerRequestQueryRoutes(router, { pool }) {
           [request.params.requestId, request.auth.organization_id],
         );
         if (!result.rowCount) return fail(response, 404, 'REQUEST_NOT_FOUND', 'Request was not found.');
-        const invited = await pool.query(
-          `SELECT o.id, o.name, o.business_type FROM request_invitations i
-           JOIN organizations o ON o.id = i.seller_organization_id
-           WHERE i.request_id = $1 ORDER BY o.name`,
-          [request.params.requestId],
-        );
-        const changes = await pool.query('SELECT * FROM request_trip_changes WHERE request_id = $1 ORDER BY trip_version DESC', [request.params.requestId]);
-        const [withRoute] = await withStops(pool, result.rows);
+        const [invited, changes, [withRoute]] = await Promise.all([
+          pool.query(
+            `SELECT o.id, o.name, o.business_type FROM request_invitations i
+             JOIN organizations o ON o.id = i.seller_organization_id
+             WHERE i.request_id = $1 ORDER BY o.name`,
+            [request.params.requestId],
+          ),
+          pool.query('SELECT * FROM request_trip_changes WHERE request_id = $1 ORDER BY trip_version DESC', [request.params.requestId]),
+          withStops(pool, result.rows),
+        ]);
         return response.json({ request: { ...requestDto(withRoute), invitedSellers: invited.rows.map((row) => ({ organizationId: row.id, name: row.name, type: row.business_type })), tripChanges: changes.rows.map(tripChangeDto) } });
       }
       const result = await pool.query(

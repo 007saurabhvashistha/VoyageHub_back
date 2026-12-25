@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import { createAuthRouter } from './routes/auth.routes.js';
@@ -24,14 +25,21 @@ import { createWhatsAppRouter, createWhatsAppWebhookRouter } from './routes/what
 import { config } from './config/index.js';
 import { accessLog, applyHttpSecurity, logRequestFailure, requestId } from './utils/httpSecurity.js';
 import { logger as defaultLogger } from './utils/logger.js';
+import { instrumentDatabase, requestMetrics, requestMetricsSettings } from './utils/requestMetrics.js';
+import { responseCompression } from './utils/responseCompression.js';
 
-export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false, whatsapp = null, billingProviders = null, billingConfig = null } = {}) {
+export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false, whatsapp = null, billingProviders = null, billingConfig = null, metrics = requestMetricsSettings() } = {}) {
   const app = express();
 
   app.disable('x-powered-by');
+  // Server-Timing (total and database time) and per-request query counts; see docs/runbooks/load-testing.md.
+  instrumentDatabase(pool);
+  app.use(requestMetrics(metrics));
   app.use(requestId());
-  if (logRequests) app.use(accessLog(logger));
+  if (logRequests) app.use(accessLog(logger, { queryCount: metrics.queryCount }));
   applyHttpSecurity(app, { allowedOrigins: corsAllowedOrigins ?? allowedOrigins, trustedProxies, trustProxyHops });
+  // gzip/br for JSON responses over 1 KB; skips streams, sign-in and account responses.
+  app.use(responseCompression());
   if (storage?.provider === 'local' && typeof storage.createRouter === 'function') app.use('/v1/local-storage', storage.createRouter());
 
   // WhatsApp provider webhooks verify signatures over the raw body, so they run before the JSON parser.
@@ -59,11 +67,22 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
     if (!pool) {
       return response.status(503).json({ status: 'not_ready', checks: { database: 'not_configured' } });
     }
+    // A database that answers slower than HEALTH_DB_TIMEOUT_MS counts as unavailable, so the load balancer
+    // stops routing here instead of queueing requests behind a stuck pool.
+    const timeoutMs = Number(process.env.HEALTH_DB_TIMEOUT_MS ?? 2000) || 2000;
+    let timer;
     try {
-      await pool.query('SELECT 1');
-      return response.status(200).json({ status: 'ready', checks: { database: 'connected' } });
+      const started = performance.now();
+      await Promise.race([
+        pool.query('SELECT 1'),
+        new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Database readiness check timed out.')), timeoutMs); }),
+      ]);
+      const latencyMs = Math.round((performance.now() - started) * 10) / 10;
+      return response.status(200).json({ status: 'ready', checks: { database: 'connected' }, latencyMs: { database: latencyMs } });
     } catch {
       return response.status(503).json({ status: 'not_ready', checks: { database: 'unavailable' } });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

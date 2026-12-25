@@ -22,10 +22,13 @@ const mfaChallengeTtlMs = config.mfaChallengeTtlMs;
 const passwordWorkFactor = 12;
 const emailVerificationLifetimeMs = 24 * 60 * 60 * 1000;
 const passwordResetLifetimeMs = 15 * 60 * 1000;
+// Compared against when no account matches, so unknown emails cost the same bcrypt time as wrong passwords.
+const timingEqualizerHash = '$2b$12$lURQgONag9SckOkvY028Nu4v/ybLGe0/jNeJRMvbRETksFqlkuwny';
 
 function apiError(response, status, code, message) {
   return response.status(status).json({ error: { code, message } });
 }
+const fail = apiError;
 
 function hashToken(token) {
   return createHash('sha256').update(token).digest('hex');
@@ -328,7 +331,8 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
         [email, businessType],
       );
       const user = account.rows[0];
-      if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+      const passwordMatches = await bcrypt.compare(password, user?.password_hash ?? timingEqualizerHash);
+      if (!user || !passwordMatches) {
         // Unknown emails have no organization audit trail; wrong passwords for real accounts are recorded (deduplicated).
         if (user) await recordSignInFailure(client, { userId: user.user_id, organizationId: user.organization_id, reason: 'invalid_password' });
         return apiError(response, 401, 'INVALID_CREDENTIALS', 'Email, password or business type is incorrect.');

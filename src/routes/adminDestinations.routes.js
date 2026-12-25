@@ -7,6 +7,7 @@ import { importFeaturedDestinations } from '../services/featuredDestinations.js'
 import { recordOperationRun } from '../services/databaseBackup.js';
 import { parseWith } from '../utils/validation.js';
 import { requireCsrf } from './auth.routes.js';
+import { invalidateReadCache } from '../services/readCache.js';
 
 const kindValues = destinationKinds.map((kind) => kind.value);
 const nameSchema = z.string().trim().min(2, 'Enter a name of at least 2 characters.').max(120);
@@ -48,6 +49,11 @@ function fail(response, status, code, message) {
 }
 
 export function registerDestinationAdminRoutes(router, pool) {
+  // Destination pickers are cached per process; any successful destination change refreshes them.
+  router.use(['/destinations', '/destination-levels'], (request, response, next) => {
+    if (request.method !== 'GET') response.on('finish', () => { if (response.statusCode < 400) invalidateReadCache('destinations'); });
+    next();
+  });
   router.get('/destinations', async (request, response, next) => {
     const input = parseWith(listSchema, request.query);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);

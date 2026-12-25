@@ -4,15 +4,43 @@ import { PGlite } from '@electric-sql/pglite';
 import pg from 'pg';
 import { EmbeddedPostgresPool } from './embeddedPool.js';
 import { databaseConnectionOptions } from '../config/deployment.js';
+import { logger } from '../utils/logger.js';
 
 const { Pool } = pg;
 
-export async function createDatabase() {
+function envInt(env, name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be a whole number from ${min} to ${max}.`);
+  return value;
+}
+
+// Pool settings for the API process. Scripts (migrations, imports) keep pg defaults and no statement timeout.
+// Server-side timeouts stop a runaway query or an abandoned transaction from holding a connection;
+// 0 turns a timeout off. With Neon, prefer the pooled (PgBouncer) connection string for the API.
+export function apiPoolOptions(env = process.env) {
+  const statementTimeout = envInt(env, 'DB_STATEMENT_TIMEOUT_MS', 15000, { max: 600000 });
+  const idleInTransactionTimeout = envInt(env, 'DB_IDLE_IN_TRANSACTION_TIMEOUT_MS', 30000, { max: 600000 });
+  return {
+    max: envInt(env, 'DB_POOL_MAX', 10, { min: 1, max: 200 }),
+    idleTimeoutMillis: envInt(env, 'DB_POOL_IDLE_TIMEOUT_MS', 30000, { max: 3600000 }),
+    connectionTimeoutMillis: envInt(env, 'DB_POOL_CONNECTION_TIMEOUT_MS', 5000, { max: 120000 }),
+    keepAlive: true,
+    application_name: 'voyagehub-api',
+    ...(statementTimeout ? { statement_timeout: statementTimeout } : {}),
+    ...(idleInTransactionTimeout ? { idle_in_transaction_session_timeout: idleInTransactionTimeout } : {}),
+  };
+}
+
+export async function createDatabase({ poolOptions = {} } = {}) {
   if (process.env.DATABASE_URL) {
-    const options = databaseConnectionOptions(process.env.DATABASE_URL, { production: process.env.NODE_ENV === 'production' });
+    const options = { ...poolOptions, ...databaseConnectionOptions(process.env.DATABASE_URL, { production: process.env.NODE_ENV === 'production' }) };
     let pool;
     try {
       pool = new Pool(options);
+      // A dropped idle connection must not crash the process; the pool replaces it.
+      pool.on('error', (error) => logger.warn('database_idle_client_error', { code: error?.code }));
       await pool.query('SELECT 1');
       return { pool, close: () => pool.end(), mode: 'managed-postgresql' };
     } catch {
