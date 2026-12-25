@@ -375,6 +375,8 @@ test('platform admins can search and paginate unified audit events while other u
   const enrollment = createTotpEnrollment('audit-admin@platform.example', mfaKey);
   await pool.query('INSERT INTO user_mfa (user_id, secret_ciphertext, enabled) VALUES ($1, $2, TRUE)', [admin.userId, enrollment.secretCiphertext]);
   const organizationId = agency.organizationId;
+  // Sign-ins during registration are audited too; this test counts only the events it seeds.
+  await pool.query("DELETE FROM organization_audit_events WHERE action LIKE 'auth.%'");
   await pool.query(
     `INSERT INTO organization_audit_events (id, organization_id, actor_user_id, action, details)
      VALUES ($1, $2, $3, 'organization.profile.updated', $4)`,

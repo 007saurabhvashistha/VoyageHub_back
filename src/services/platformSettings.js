@@ -9,13 +9,13 @@ const nonCountryKinds = destinationKinds.filter((kind) => kind.value !== 'countr
 export const platformSettingDefinitions = {
   monetization_subscriptions_enabled: {
     label: 'Subscription plans',
-    description: 'Feature gate only. Subscription plans and billing must be implemented separately before charging users.',
+    description: 'Shows Billing with subscription plans (Razorpay for INR, Stripe otherwise) and applies plan limits such as offers per month. Set up plans in Admin > Billing first.',
     type: 'boolean',
     defaultValue: () => false,
   },
   monetization_credits_enabled: {
     label: 'Seller credits',
-    description: 'Feature gate only. Credit balances, purchase and usage workflows must be implemented separately.',
+    description: 'Sellers buy credit packs and spend credits per new offer (see Credits per offer). Plan allowances are granted on each paid renewal.',
     type: 'boolean',
     defaultValue: () => false,
   },
@@ -27,9 +27,31 @@ export const platformSettingDefinitions = {
   },
   monetization_featured_listings_enabled: {
     label: 'Paid featured seller listings',
-    description: 'Feature gate only. Paid ranking, listing purchase and placement workflows must be implemented separately.',
+    description: 'Sellers buy featured periods; featured sellers are listed first in the agency supplier directory.',
     type: 'boolean',
     defaultValue: () => false,
+  },
+  credits_per_offer: {
+    label: 'Credits per offer',
+    description: 'Credits a seller spends on each new offer while Seller credits is on. 0 keeps offers free.',
+    unit: 'credits',
+    min: 0,
+    max: 100,
+    defaultValue: () => 1,
+  },
+  written_reviews_enabled: {
+    label: 'Public written reviews',
+    description: 'Lets booking parties write a review with their rating. Reviews and replies stay hidden until an admin publishes them in Moderation.',
+    type: 'boolean',
+    defaultValue: () => false,
+  },
+  written_review_edit_days: {
+    label: 'Written review edit window',
+    description: 'Days after first submitting a written review that the author can still edit it (each edit goes back to moderation).',
+    unit: 'days',
+    min: 1,
+    max: 90,
+    defaultValue: () => 14,
   },
   max_offers_per_request: {
     label: 'Active offers per request',

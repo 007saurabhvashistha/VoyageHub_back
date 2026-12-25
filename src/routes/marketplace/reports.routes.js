@@ -21,6 +21,9 @@ export function registerReportRoutes(router, { pool, reportLimiter }) {
       organization: [`SELECT $1::uuid AS target_organization_id WHERE $1::uuid <> $2::uuid AND EXISTS (
         SELECT 1 FROM request_targets t JOIN marketplace_requests r ON r.id = t.request_id
         WHERE (r.agency_organization_id = $2 AND t.seller_organization_id = $1) OR (r.agency_organization_id = $1 AND t.seller_organization_id = $2))`, [targetId, me]],
+      // Only the reviewed organization can report a written review, and only once it is published.
+      review: [`SELECT reviewer_organization_id AS target_organization_id FROM organization_reviews
+        WHERE id = $1 AND reviewee_organization_id = $2 AND comment_status = 'published'`, [targetId, me]],
     };
     try {
       const [sql, params] = targetQueries[targetType];

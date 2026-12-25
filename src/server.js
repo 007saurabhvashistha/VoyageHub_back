@@ -10,6 +10,9 @@ import { startWebhookDeliveryWorker } from './jobs/webhookDeliveries.js';
 import { startAlertDigestWorker } from './jobs/alertDigests.js';
 import { startDailyNotificationSummaryWorker } from './jobs/dailyNotificationSummaries.js';
 import { startHotelRoomHoldWorker } from './services/hotelRoomHolds.js';
+import { startWhatsAppOutboxWorker } from './jobs/whatsappOutbox.js';
+import { loadWhatsAppConfig } from './services/whatsapp/config.js';
+import { createWhatsAppClient } from './services/whatsapp/providers.js';
 import { config } from './config/index.js';
 import { createResendEmailDelivery } from './services/resendEmailDelivery.js';
 import { createSmtpEmailDelivery } from './services/smtpEmailDelivery.js';
@@ -19,6 +22,8 @@ import { createMalwareScanner } from './services/malwareScanner.js';
 import { resolveEmailTokenEncryptionKey } from './utils/emailActionTokens.js';
 import { validateDeployment } from './config/deployment.js';
 import { logger } from './utils/logger.js';
+import { billingConfig } from './services/billing/config.js';
+import { billingStartupProblems } from './services/billing/service.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10000;
 
@@ -38,6 +43,10 @@ function createEmailDelivery({ pool, tokenEncryptionKey }) {
 
 process.env.NODE_ENV ??= 'production';
 validateDeployment();
+// Throws on incomplete provider settings, and refuses the dev-only console provider in production.
+const whatsappSettings = loadWhatsAppConfig();
+const whatsappClient = createWhatsAppClient(whatsappSettings);
+const whatsapp = { settings: whatsappSettings, client: whatsappClient };
 const port = config.port;
 const database = await createDatabase();
 const { pool } = database;
@@ -45,6 +54,11 @@ const { pool } = database;
 const schema = await pool.query("SELECT to_regclass('public.schema_migrations') AS ledger").catch(() => null);
 if (!schema?.rows[0]?.ledger) {
   logger.error('database_not_migrated', { hint: 'Run `npm run db:migrate` before starting the API.' });
+}
+const billingProblems = await billingStartupProblems(pool, billingConfig());
+if (billingProblems.length) {
+  await database.close();
+  throw Object.assign(new Error(`A monetization switch is on but billing is not configured: ${billingProblems.join(' ')}`), { code: 'INVALID_DEPLOYMENT_CONFIG' });
 }
 
 const tokenEncryptionKey = resolveEmailTokenEncryptionKey();
@@ -74,6 +88,7 @@ const app = createApp({
   trustProxyHops: config.http.trustProxyHops,
   logger,
   logRequests: true,
+  whatsapp,
 });
 
 const stopWorkers = [
@@ -87,6 +102,7 @@ const stopWorkers = [
   startAlertDigestWorker(pool, { intervalMs: config.routing.digestIntervalMs }),
   startDailyNotificationSummaryWorker(pool, { intervalMs: config.routing.digestIntervalMs }),
   startHotelRoomHoldWorker(pool),
+  startWhatsAppOutboxWorker(pool, { client: whatsappClient, settings: whatsappSettings, logger }),
 ];
 
 const server = app.listen(port, '0.0.0.0', () => {
@@ -99,6 +115,7 @@ const server = app.listen(port, '0.0.0.0', () => {
     malwareScanning: malwareScanner ? malwareScanner.provider : 'not configured (uploads stay unreadable)',
     guestDataEncryption: guestDataEncryptionKey ? 'configured' : 'not configured (booking confirmation disabled)',
     webhookSigning: webhookEncryptionKey ? 'configured' : 'not configured (webhook endpoints disabled)',
+    whatsappAlerts: whatsappClient ? whatsappClient.name : 'disabled',
     corsOrigins: allowedOrigins.length ? allowedOrigins : 'same-origin proxy only',
   });
 });

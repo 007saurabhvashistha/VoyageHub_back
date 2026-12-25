@@ -13,6 +13,8 @@ import { registerAgencyVerificationAdminRoutes } from './adminAgencyVerification
 import { verificationDecisionSchema, verificationDocumentStatus } from '../services/verificationDocuments.js';
 import { parseWith } from '../utils/validation.js';
 import { registerDisputeAdminRoutes } from './trust.routes.js';
+import { registerWrittenReviewAdminRoutes } from './writtenReviews.routes.js';
+import { registerBillingAdminRoutes } from './adminBilling.routes.js';
 import { getMarketplaceDashboard, parseAnalyticsRange } from '../services/marketplaceAnalytics.js';
 import { config } from '../config/index.js';
 import { z } from 'zod';
@@ -22,7 +24,7 @@ function fail(response, status, code, message) {
   return response.status(status).json({ error: { code, message } });
 }
 
-const adminAuditSources = ['organization', 'seller_profile', 'seller_verification', 'agency_verification', 'platform_setting', 'request_trip', 'request_deadline', 'support_view'];
+const adminAuditSources = ['organization', 'seller_profile', 'seller_verification', 'agency_verification', 'platform_setting', 'request_trip', 'request_deadline', 'support_view', 'billing'];
 const supportViewReasonSchema = z.object({
   reason: z.string().trim().min(10).max(500),
 });
@@ -37,7 +39,7 @@ const auditSearchSchema = z.object({
   limit: z.coerce.number().int().positive().max(config.adminAudit.maxPageSize).default(config.adminAudit.maxPageSize),
 });
 
-export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey = null }) {
+export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey = null, billing = null }) {
   const router = Router();
   router.use((request, response, next) => loadSession(pool, request, response, next));
   router.use((request, response, next) => request.auth.is_platform_admin
@@ -54,6 +56,8 @@ export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey
   registerAgencyVerificationAdminRoutes(router, pool);
   registerHotelPropertyAdminRoutes(router, pool);
   registerDisputeAdminRoutes(router, pool);
+  registerWrittenReviewAdminRoutes(router, pool);
+  if (billing) registerBillingAdminRoutes(router, billing);
 
   router.get('/analytics/marketplace', async (request, response, next) => {
     const range = parseAnalyticsRange(request.query);
@@ -128,6 +132,12 @@ export function createAdminRouter({ pool, storage = null, guestDataEncryptionKey
       FROM admin_support_view_accesses access
       JOIN organizations organization ON organization.id = access.organization_id
       LEFT JOIN users actor ON actor.id = access.admin_user_id
+      UNION ALL
+      SELECT event.id::text, 'billing', event.organization_id, COALESCE(organization.name, 'Platform'),
+             event.actor_user_id, actor.full_name, event.action, NULL::uuid, NULL::text, event.details, event.created_at
+      FROM billing_admin_events event
+      LEFT JOIN organizations organization ON organization.id = event.organization_id
+      LEFT JOIN users actor ON actor.id = event.actor_user_id
     )
     SELECT * FROM audit_rows
     WHERE ($1::text IS NULL OR CONCAT_WS(' ', source, action, organization_name, actor_name, target_name, details::text) ILIKE $1)

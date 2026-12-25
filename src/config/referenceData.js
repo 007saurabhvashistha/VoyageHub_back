@@ -183,6 +183,7 @@ export const reportTargetTypes = [
   { value: 'offer', label: 'Offer' },
   { value: 'message', label: 'Message' },
   { value: 'organization', label: 'Organization' },
+  { value: 'review', label: 'Written review' },
 ];
 
 export const reportCategories = [

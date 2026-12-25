@@ -212,7 +212,7 @@ test('session inventory is private and sign out everywhere revokes all of the us
   assert.equal(sessionAudit.rows[0].details.sessionId, otherSession.id);
   assert.equal(sessionAudit.rows[1].details.revokedSessions, 1);
   assert.ok(!JSON.stringify(sessionAudit.rows).includes(current.cookie.split('=')[1]));
-  const foreignAudit = await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events e JOIN users u ON u.id = e.target_user_id WHERE u.email = 'other@example.test'");
+  const foreignAudit = await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events e JOIN users u ON u.id = e.target_user_id WHERE u.email = 'other@example.test' AND e.action LIKE 'session.%'");
   assert.equal(foreignAudit.rows[0].count, 0);
 });
 
@@ -225,6 +225,46 @@ test('login does not authenticate an account under a different business type', a
     body: JSON.stringify({ email: registration.email, password: registration.password, business_type: 'hotelier' }),
   });
   assert.equal(login.status, 401);
+});
+
+test('sign-ins and failed sign-ins are audited without secrets, and failures cannot flood the log', async (context) => {
+  const { pool, baseUrl } = await startIdentityApp(context);
+  const account = await registerAndVerify(baseUrl, pool);
+  const attempt = (email, password) => fetch(`${baseUrl}/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password, business_type: 'agency' }),
+  });
+  const wrongPassword = `wrong-${randomUUID()}`;
+  for (let index = 0; index < 2; index += 1) assert.equal((await attempt(registration.email, wrongPassword)).status, 401);
+  assert.equal((await attempt('nobody@example.test', wrongPassword)).status, 401);
+  const signedIn = await attempt(registration.email, registration.password);
+  assert.equal(signedIn.status, 200);
+  const ownerCookie = signedIn.headers.get('set-cookie').split(';')[0];
+
+  const audit = await pool.query(
+    "SELECT organization_id, actor_user_id, target_user_id, action, details FROM organization_audit_events WHERE action LIKE 'auth.%' ORDER BY created_at",
+  );
+  // Two wrong passwords within a minute collapse into one event; the unknown email writes nothing (4 of the 5 allowed failures used).
+  assert.deepEqual(audit.rows.map((row) => row.action), ['auth.sign_in_failed', 'auth.signed_in']);
+  const [failed, signedInEvent] = audit.rows;
+  assert.equal(failed.organization_id, account.organization.id);
+  assert.equal(failed.target_user_id, account.user.id);
+  assert.equal(failed.actor_user_id, null);
+  assert.deepEqual(failed.details, { reason: 'invalid_password' });
+  assert.equal(signedInEvent.actor_user_id, account.user.id);
+  assert.deepEqual(signedInEvent.details, { mfa: false });
+  const auditText = JSON.stringify(audit.rows).toLowerCase();
+  for (const secret of [wrongPassword, registration.password, registration.email.toLowerCase(), 'nobody@example.test']) assert.ok(!auditText.includes(secret.toLowerCase()));
+
+  // Once the dedupe window has passed, the next failure is recorded again.
+  await pool.query("UPDATE organization_audit_events SET created_at = NOW() - INTERVAL '2 minutes' WHERE action = 'auth.sign_in_failed'");
+  assert.equal((await attempt(registration.email, wrongPassword)).status, 401);
+  const failures = await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events WHERE action = 'auth.sign_in_failed'");
+  assert.equal(failures.rows[0].count, 2);
+
+  const events = await (await fetch(`${baseUrl}/v1/organization/audit-events`, { headers: { cookie: ownerCookie } })).json();
+  assert.ok(events.events.some((event) => event.action === 'auth.sign_in_failed' && event.targetName === registration.full_name));
 });
 
 test('verification resend is enumeration-safe and tokens are single-use', async (context) => {
@@ -403,6 +443,13 @@ test('platform admins must enroll MFA; TOTP challenges reject replay and recover
   assert.equal(replacementRecovery.status, 200);
   const mfaAudit = await pool.query("SELECT action FROM organization_audit_events WHERE target_user_id = $1 AND action LIKE 'mfa.%' ORDER BY created_at", [account.user.id]);
   assert.deepEqual(mfaAudit.rows.map((row) => row.action), ['mfa.enabled', 'mfa.recovery_codes_rotated']);
+  const signInAudit = await pool.query("SELECT action, details FROM organization_audit_events WHERE target_user_id = $1 AND action IN ('auth.signed_in', 'auth.mfa_challenge_failed') ORDER BY created_at, action", [account.user.id]);
+  assert.equal(signInAudit.rows.filter((row) => row.action === 'auth.signed_in' && row.details.mfa === true).length, 3);
+  assert.equal(signInAudit.rows.filter((row) => row.action === 'auth.signed_in' && row.details.mfa === false).length, 1);
+  const failedChallenges = signInAudit.rows.filter((row) => row.action === 'auth.mfa_challenge_failed');
+  assert.deepEqual(failedChallenges.map((row) => row.details), [{ attempts: 1, challengeLocked: false }, { attempts: 1, challengeLocked: false }]);
+  const auditText = JSON.stringify(signInAudit.rows);
+  for (const secret of [acceptedTotp, recoveryCodes[0], rotatedCodes[0], enrollmentBody.secret, registration.password]) assert.ok(!auditText.includes(secret));
 });
 
 test('registration can skip email verification when explicitly disabled', async (context) => {

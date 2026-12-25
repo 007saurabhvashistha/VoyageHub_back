@@ -11,6 +11,7 @@ import { fail } from './shared.js';
 import { sellerSettingsSchema } from './schemas.js';
 import { uuidPattern, validDate } from '../../services/marketplaceRequests.js';
 import { applyBlocksToInventory, listBlockedDates } from '../../services/hotelBlockedDates.js';
+import { featuredListingsActive } from '../../services/billing/service.js';
 
 // Seller profile/settings, supplier directory and favourites, hotel inventory.
 export function registerSellerRoutes(router, { pool, storage }) {
@@ -101,6 +102,8 @@ export function registerSellerRoutes(router, { pool, storage }) {
     }
     try {
       const searchPattern = search ? `%${search}%` : null;
+      // Paid featured listings rank first only while the featured-listings switch is on.
+      const featuredOn = await featuredListingsActive(pool);
       const values = [searchPattern, country || null, request.auth.organization_id, favoritesOnly];
       const where = `p.verification_status = 'approved' AND p.accepting_requests AND ${organizationIsActive('o')} AND o.business_type IN ('dmc', 'hotelier')
         AND ($1::text IS NULL OR o.name ILIKE $1 OR p.property_city ILIKE $1
@@ -116,11 +119,13 @@ export function registerSellerRoutes(router, { pool, storage }) {
         `SELECT o.id AS organization_id, o.name AS organization_name, o.business_type, o.country_code,
           p.coverage_destinations, p.property_city,
           EXISTS (SELECT 1 FROM agency_preferred_sellers preferred
-            WHERE preferred.agency_organization_id = $3 AND preferred.seller_organization_id = o.id) AS is_favorite
+            WHERE preferred.agency_organization_id = $3 AND preferred.seller_organization_id = o.id) AS is_favorite,
+          ($7::boolean AND EXISTS (SELECT 1 FROM billing_featured_listings featured WHERE featured.organization_id = o.id
+            AND featured.canceled_at IS NULL AND featured.starts_at <= NOW() AND featured.ends_at > NOW())) AS is_featured
          FROM seller_profiles p JOIN organizations o ON o.id = p.organization_id
          WHERE ${where}
-         ORDER BY is_favorite DESC, o.name ASC, o.id ASC LIMIT $5 OFFSET $6`,
-        [...values, limit, offset],
+         ORDER BY is_favorite DESC, is_featured DESC, o.name ASC, o.id ASC LIMIT $5 OFFSET $6`,
+        [...values, limit, offset, featuredOn],
       );
       return response.json({
         suppliers: result.rows.map((row) => ({
@@ -131,6 +136,7 @@ export function registerSellerRoutes(router, { pool, storage }) {
           coverageDestinations: row.coverage_destinations,
           propertyCity: row.property_city,
           isFavorite: row.is_favorite,
+          featured: row.is_featured,
           verified: true,
         })),
         pagination: { limit, offset, total: Number(count.rows[0].total) },

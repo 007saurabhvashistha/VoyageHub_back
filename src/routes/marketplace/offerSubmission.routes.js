@@ -5,10 +5,12 @@ import { audienceFor, capabilities } from '../../config/referenceData.js';
 import { offerSchemaFor, replaceLineItems, replaceOptions } from '../../services/offerInput.js';
 import { parseWith } from '../../utils/validation.js';
 import { fail, notify } from './shared.js';
+import { recordOrganizationEvent } from '../../services/organizationAudit.js';
 import { offerLibrarySchema } from './schemas.js';
 import { uuidPattern, parseTripVersion } from '../../services/marketplaceRequests.js';
 import { offerDto, loadOfferParts } from '../../services/marketplaceOffers.js';
 import { findStayBlock, offeredRoomTypes, stayBlockedError } from '../../services/hotelBlockedDates.js';
+import { applyOfferBillingRules } from '../../services/billing/service.js';
 
 // Seller decline, offer submission and the offer library.
 export function registerOfferSubmissionRoutes(router, { pool }) {
@@ -132,7 +134,14 @@ export function registerOfferSubmissionRoutes(router, { pool }) {
       const offer = result.rows[0];
       await replaceLineItems(client, offer.id, offerInput.line_items ?? [], randomUUID);
       await replaceOptions(client, offer.id, offerInput.options, randomUUID);
+      // Plan limits and per-offer credits; a no-op while the monetization switches are off.
+      const billingRules = await applyOfferBillingRules(client, { organizationId: request.auth.organization_id, offerId: offer.id, actorUserId: request.auth.user_id });
+      if (!billingRules.ok) {
+        await client.query('ROLLBACK');
+        return fail(response, billingRules.status, billingRules.code, billingRules.message);
+      }
       const parts = await loadOfferParts(client, [offer.id]);
+      await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'offer.submitted', details: { offerId: offer.id, requestId: request.params.requestId, requestCode: target.rows[0].request_code, offerKind } });
       await notify(client, target.rows[0].agency_organization_id, 'offer_submitted', 'New seller offer', `${target.rows[0].request_code} / ${request.auth.organization_name} / ${target.rows[0].destination}`, { requestId: request.params.requestId, requestCode: target.rows[0].request_code, offerId: offer.id });
       await client.query('COMMIT');
       return response.status(201).json({ offer: offerDto(offer, { ...parts(offer.id), request: target.rows[0] }) });

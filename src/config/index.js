@@ -227,6 +227,7 @@ export function loadConfig(env = process.env) {
     if (parsed.STORAGE_PROVIDER === 'local') throw new Error('STORAGE_PROVIDER=local is for development only; use s3 or azure in production.');
     if (parsed.MALWARE_SCANNER === 'development') throw new Error('MALWARE_SCANNER=development is for development only; use clamav in production.');
     if (env.EMAIL_PROVIDER === 'console') throw new Error('EMAIL_PROVIDER=console is for development only; use resend or smtp in production.');
+    if (env.WHATSAPP_PROVIDER?.trim().toLowerCase() === 'console') throw new Error('WHATSAPP_PROVIDER=console is for development only; use meta (recommended) or wasender in production.');
   }
   return {
     port: parsed.PORT,

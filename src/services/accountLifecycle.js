@@ -81,6 +81,17 @@ export async function closeOrganization(client, organizationId) {
     [organizationId],
   );
   await client.query("UPDATE hotel_properties SET active = FALSE, name = 'Closed hotel', updated_at = NOW() WHERE organization_id = $1", [organizationId]);
+  // Written review and reply text the organization wrote is removed; star ratings stay as anonymous aggregates.
+  await client.query(
+    `UPDATE organization_reviews SET comment = NULL, comment_status = NULL, comment_moderation_note = NULL
+     WHERE reviewer_organization_id = $1 AND comment IS NOT NULL`,
+    [organizationId],
+  );
+  await client.query(
+    `UPDATE organization_reviews SET reply = NULL, reply_status = NULL, reply_moderation_note = NULL
+     WHERE reviewee_organization_id = $1 AND reply IS NOT NULL`,
+    [organizationId],
+  );
   await client.query(
     'UPDATE organizations SET name = $2, closed_at = NOW(), closure_requested_at = COALESCE(closure_requested_at, NOW()) WHERE id = $1',
     [organizationId, closedOrganizationName],

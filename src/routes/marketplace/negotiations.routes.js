@@ -168,9 +168,15 @@ export function registerNegotiationRoutes(router, { pool }) {
          ), closed AS (
            UPDATE offer_negotiations SET status = 'closed', responded_at = NOW()
            WHERE status = 'open' AND offer_id IN (SELECT id FROM withdrawn)
+         ), audited AS (
+           -- Same statement as the withdrawal, so the audit row and the status change commit together.
+           INSERT INTO organization_audit_events (id, organization_id, actor_user_id, action, details)
+           SELECT gen_random_uuid(), $2, $3, 'offer.withdrawn',
+                  jsonb_build_object('offerId', id, 'requestId', request_id, 'requestCode', request_code)
+           FROM withdrawn
          )
          SELECT * FROM withdrawn`,
-        [request.params.offerId, request.auth.organization_id],
+        [request.params.offerId, request.auth.organization_id, request.auth.user_id],
       );
       if (!result.rowCount) return fail(response, 404, 'OFFER_NOT_WITHDRAWABLE', 'Active offer was not found.');
       await notify(pool, result.rows[0].agency_organization_id, 'offer_withdrawn', 'Seller withdrew an offer', `${result.rows[0].request_code} / ${result.rows[0].destination}`, { offerId: result.rows[0].id, requestId: result.rows[0].request_id, requestCode: result.rows[0].request_code });

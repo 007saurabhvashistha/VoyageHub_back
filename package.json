@@ -21,6 +21,7 @@
     "routing:launch": "node scripts/launch-routing.js",
     "load:test": "node scripts/load-test.js",
     "db:seed-demo": "node scripts/seed-demo.js",
+    "billing:sync-plans": "node scripts/billing-sync-plans.js",
     "setup": "npm run db:migrate && npm run db:seed-demo",
     "check": "node --check src/server.js && npm test"
   },
@@ -46,8 +47,10 @@
     "nodemailer": "^10.0.15",
     "otplib": "^13.5.0",
     "pg": "^8.13.1",
+    "razorpay": "2.9.9",
     "request-filtering-agent": "^3.2.1",
     "standardwebhooks": "^1.1.1",
+    "stripe": "23.4.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {

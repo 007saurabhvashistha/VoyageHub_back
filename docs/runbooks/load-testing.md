@@ -40,3 +40,23 @@ The script exits with code 1 when a threshold is missed or authentication fails,
 - **401/403**: the test session expired or was signed out. Sign in again and update `LOAD_TEST_SESSION_COOKIE`.
 
 Record the date, target, settings and the summary table in the ops log. Keep the JSON report with the launch evidence.
+
+## Load test results (local, embedded DB)
+
+**Date:** 2026-12-25. **Target:** `http://localhost:4300`, one `node src/server.js` process on a Windows 11 developer laptop with the embedded PGlite database (migrated, destinations and demo accounts seeded, development providers, `.env` and `DATABASE_URL` not loaded). Each run lasted 30 s. The laptop was also running other development work, so the numbers vary between runs.
+
+| Scenario | Concurrency | Requests | Requests/s | p50 ms | p95 ms | p99 ms | Errors (5xx, network, unexpected 4xx) | 429 (rate limited) | Verdict (p95 <= 800 ms, errors <= 1%) |
+|---|---|---|---|---|---|---|---|---|---|
+| `health` (run 1) | 20 | 3,790 | 124.4 | 131 | 334 | 559 | 0 (0%) | 0 | PASSED |
+| `health` (run 2) | 20 | 3,064 | 100.5 | 129 | 500 | 1,825 | 0 (0%) | 0 | PASSED |
+| `public` | 5 | 2,725 | 90.3 | 23 | 182 | 362 | 0 (0%) | 851 (all on destination search) | PASSED |
+| `public` (run 1) | 20 | 1,892 | 62.4 | 229 | 878 | 1,280 | 0 (0%) | 510 | FAILED (p95) |
+| `public` (run 2) | 20 | 1,230 | 40.3 | 237 | 2,286 | 3,958 | 0 (0%) | 290 | FAILED (p95) |
+| `authenticated` (demo agency) | 10 | 474 | 15.6 | 502 | 1,445 | 2,905 | 0 (0%) | 38 (marketplace read limit) | FAILED (p95) |
+
+What this shows:
+
+- No request failed. Every non-2xx response was a `429` from the existing rate limits (destination search and the per-organization marketplace read limit), which the script counts as protection, not errors.
+- Tail latency rises above 800 ms at 10-20 concurrent clients. The embedded database runs in the same process and handles one query at a time, so every database-backed route queues behind the others. These numbers are a lower bound for a single process with an in-process database. They are **not** a prediction for production.
+
+**Caveat:** production uses Neon PostgreSQL with a connection pool, on different hosting. Repeat the `public` and `authenticated` scenarios against a staging copy on the production plan (or against production in an agreed quiet window with `--confirm-host` and a test account) before launch, and record the results here. That run has not been done yet.

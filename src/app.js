@@ -16,11 +16,16 @@ import { createAlertPreferenceRouter, createHotelPropertyRouter } from './routes
 import { createTrustRouter } from './routes/trust.routes.js';
 import { createApiTokenRouter, createPublicApiRouter } from './routes/publicApi.routes.js';
 import { createReportsRouter } from './routes/reports.routes.js';
+import { createPreferencesRouter } from './routes/preferences.routes.js';
+import { createBillingRouter, createBillingWebhookRouter } from './routes/billing.routes.js';
+import { billingConfig as defaultBillingConfig } from './services/billing/config.js';
+import { createBillingProviders } from './services/billing/providers.js';
+import { createWhatsAppRouter, createWhatsAppWebhookRouter } from './routes/whatsapp.routes.js';
 import { config } from './config/index.js';
 import { accessLog, applyHttpSecurity, logRequestFailure, requestId } from './utils/httpSecurity.js';
 import { logger as defaultLogger } from './utils/logger.js';
 
-export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false } = {}) {
+export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false, whatsapp = null, billingProviders = null, billingConfig = null } = {}) {
   const app = express();
 
   app.disable('x-powered-by');
@@ -28,6 +33,13 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   if (logRequests) app.use(accessLog(logger));
   applyHttpSecurity(app, { allowedOrigins: corsAllowedOrigins ?? allowedOrigins, trustedProxies, trustProxyHops });
   if (storage?.provider === 'local' && typeof storage.createRouter === 'function') app.use('/v1/local-storage', storage.createRouter());
+
+  // WhatsApp provider webhooks verify signatures over the raw body, so they run before the JSON parser.
+  app.use('/v1/integrations/whatsapp', createWhatsAppWebhookRouter({ pool, whatsapp, logger }));
+  const resolvedBillingConfig = billingConfig ?? defaultBillingConfig();
+  const billing = { pool, config: resolvedBillingConfig, providers: createBillingProviders(resolvedBillingConfig, billingProviders), logger };
+  // Payment provider webhooks verify signatures over the raw body, so they are mounted before express.json().
+  app.use('/v1/billing/webhooks', createBillingWebhookRouter({ billing }));
 
   // Large groups' guest lists exceed the default body limit.
   app.use('/v1/bookings', express.json({ limit: '64kb' }));
@@ -57,8 +69,9 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
 
   app.use('/v1/auth', createAuthRouter({ pool, secureCookies, cookieName, emailDelivery, tokenEncryptionKey, mfaEncryptionKey, emailVerificationRequired }));
   app.use('/v1/marketplace', createMarketplaceRouter({ pool, storage, comparisonRateFetch, crmItineraryCreate, marketplaceReadRateLimit }));
-  app.use('/v1/admin', createAdminRouter({ pool, storage, guestDataEncryptionKey }));
+  app.use('/v1/admin', createAdminRouter({ pool, storage, guestDataEncryptionKey, billing }));
   app.use('/v1/notifications', createNotificationRouter({ pool }));
+  app.use('/v1/whatsapp', createWhatsAppRouter({ pool, whatsapp, logger }));
   app.use('/v1/organization', createOrganizationRouter({ pool }));
   app.use('/v1/reference-data', createReferenceDataRouter({ pool, cookieName }));
   app.use('/v1/account', createAccountRouter({ pool, cookieName, secureCookies }));
@@ -73,6 +86,8 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   app.use('/v1/integrations/api-tokens', createApiTokenRouter({ pool }));
   app.use('/v1/public', createPublicApiRouter({ pool }));
   app.use('/v1/reports', createReportsRouter({ pool }));
+  app.use('/v1/preferences', createPreferencesRouter({ pool, comparisonRateFetch }));
+  app.use('/v1/billing', createBillingRouter({ billing }));
 
   app.use((_request, response) => {
     response.status(404).json({

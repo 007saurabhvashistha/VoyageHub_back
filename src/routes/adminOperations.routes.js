@@ -1,5 +1,6 @@
 import { config } from '../config/index.js';
 import { operationRunKinds } from '../config/referenceData.js';
+import { whatsappHealth } from '../services/whatsapp/health.js';
 
 function runDto(row) {
   if (!row) return null;
@@ -11,7 +12,7 @@ function runDto(row) {
 export function registerOperationsAdminRoutes(router, pool) {
   router.get('/operations', async (_request, response, next) => {
     try {
-      const [latest, recent, webhooks] = await Promise.all([
+      const [latest, recent, webhooks, whatsapp] = await Promise.all([
         pool.query(
           `SELECT DISTINCT ON (kind, status) * FROM operation_runs
            ORDER BY kind, status, finished_at DESC`,
@@ -24,6 +25,7 @@ export function registerOperationsAdminRoutes(router, pool) {
              (SELECT COUNT(*) FROM webhook_deliveries WHERE status IN ('pending', 'retrying', 'processing')) AS queued_deliveries,
              (SELECT COUNT(*) FROM webhook_deliveries WHERE status = 'dead_letter') AS dead_letter_deliveries`,
         ),
+        whatsappHealth(pool),
       ]);
       const now = Date.now();
       const checks = operationRunKinds.filter((kind) => kind.monitored).map(({ value, label }) => {
@@ -44,6 +46,7 @@ export function registerOperationsAdminRoutes(router, pool) {
           queuedDeliveries: Number(counts.queued_deliveries),
           deadLetterDeliveries: Number(counts.dead_letter_deliveries),
         },
+        whatsapp,
       });
     } catch (error) {
       return next(error);

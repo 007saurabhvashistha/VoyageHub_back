@@ -8,6 +8,8 @@ Use these when something is wrong, or on the schedule below. Each runbook says w
 | [Incident response](incident-response.md) | The site is down, data may have leaked, or an account is compromised |
 | [Common failures](common-failures.md) | Email, documents, scanning, workers or the database misbehave |
 | [Webhooks](webhooks.md) | A customer's webhooks fail, or an endpoint was disabled |
+| [WhatsApp alerts](whatsapp-alerts.md) | Setting up Meta Cloud API or WasenderAPI, or WhatsApp alerts fail |
+| [Billing and payments](billing.md) | Setting up Razorpay or Stripe, switching charging on, refunds, or a payment/webhook problem |
 | [Secrets and key rotation](secrets-and-key-rotation.md) | A secret is exposed, a staff member leaves, or a key must change |
 | [Load testing](load-testing.md) | Before launch, a traffic push, or after changes to matching, offers or the database plan |
 

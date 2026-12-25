@@ -6,7 +6,7 @@ import { config, isCountryCode } from '../config/index.js';
 import { createRateLimiter } from '../utils/rateLimit.js';
 import { businessTypes, capabilities, coverageModes } from '../config/referenceData.js';
 import { capabilitiesFor, requireCapability } from '../services/permissions.js';
-import { recordOrganizationEvent, recordUserSecurityEvent } from '../services/organizationAudit.js';
+import { recordOrganizationEvent, recordSignInFailure, recordUserSecurityEvent } from '../services/organizationAudit.js';
 import { parseWith } from '../utils/validation.js';
 import { encryptEmailActionToken, hashEmailActionToken } from '../utils/emailActionTokens.js';
 import { decryptSecret, encryptSecret } from '../utils/encryption.js';
@@ -329,10 +329,18 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
       );
       const user = account.rows[0];
       if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+        // Unknown emails have no organization audit trail; wrong passwords for real accounts are recorded (deduplicated).
+        if (user) await recordSignInFailure(client, { userId: user.user_id, organizationId: user.organization_id, reason: 'invalid_password' });
         return apiError(response, 401, 'INVALID_CREDENTIALS', 'Email, password or business type is incorrect.');
       }
-      if (!user.email_verified_at) return apiError(response, 403, 'EMAIL_NOT_VERIFIED', 'Verify your email address before signing in.');
-      if (user.suspended_at) return apiError(response, 403, 'ORGANIZATION_SUSPENDED', 'This organization is suspended. Contact platform support.');
+      if (!user.email_verified_at) {
+        await recordSignInFailure(client, { userId: user.user_id, organizationId: user.organization_id, reason: 'email_not_verified' });
+        return apiError(response, 403, 'EMAIL_NOT_VERIFIED', 'Verify your email address before signing in.');
+      }
+      if (user.suspended_at) {
+        await recordSignInFailure(client, { userId: user.user_id, organizationId: user.organization_id, reason: 'organization_suspended' });
+        return apiError(response, 403, 'ORGANIZATION_SUSPENDED', 'This organization is suspended. Contact platform support.');
+      }
 
       if (user.mfa_enabled) {
         if (!mfaEncryptionKey) return apiError(response, 503, 'MFA_NOT_CONFIGURED', 'MFA verification is unavailable until its encryption key is configured.');
@@ -341,6 +349,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
       }
 
       const session = await saveSession(client, user.user_id, user.organization_id);
+      await recordOrganizationEvent(client, { organizationId: user.organization_id, actorUserId: user.user_id, action: 'auth.signed_in', targetUserId: user.user_id, details: { mfa: false } });
       createSessionCookie(response, session.token, cookieName, secureCookies);
       return response.status(200).json({
         user: { id: user.user_id, fullName: user.full_name, email: user.email, isPlatformAdmin: user.is_platform_admin, mfaEnabled: false },
@@ -473,12 +482,15 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
       if (!valid) {
         const attempts = Number(challengeRow.attempts) + 1;
         await client.query('UPDATE mfa_login_challenges SET attempts = $2::SMALLINT, used_at = CASE WHEN $2::SMALLINT >= 5 THEN NOW() ELSE used_at END WHERE id = $1', [challengeRow.id, attempts]);
+        // Bounded: a challenge needs the password first and allows at most 5 codes.
+        await recordOrganizationEvent(client, { organizationId: challengeRow.organization_id, actorUserId: challengeRow.user_id, action: 'auth.mfa_challenge_failed', targetUserId: challengeRow.user_id, details: { attempts, challengeLocked: attempts >= 5 } });
         await client.query('COMMIT');
         if (attempts >= 5) clearMfaChallengeCookie(response, cookieName, secureCookies);
         return apiError(response, 401, 'MFA_CODE_INVALID', attempts >= 5 ? 'Too many invalid codes. Sign in again.' : 'The MFA code is invalid or already used.');
       }
       await client.query('UPDATE mfa_login_challenges SET used_at = NOW() WHERE id = $1', [challengeRow.id]);
       const session = await saveSession(client, challengeRow.user_id, challengeRow.organization_id);
+      await recordOrganizationEvent(client, { organizationId: challengeRow.organization_id, actorUserId: challengeRow.user_id, action: 'auth.signed_in', targetUserId: challengeRow.user_id, details: { mfa: true } });
       const account = await client.query(
         `SELECT u.full_name, u.email, u.is_platform_admin, organization.id AS organization_id,
                 organization.name AS organization_name, organization.business_type, organization.country_code

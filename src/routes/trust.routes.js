@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { loadSession, requireActiveAccount, requireCsrf, requireMfaForPlatformAdmin } from './auth.routes.js';
 import { bookingRatingScale } from '../config/referenceData.js';
 import { parseWith } from '../utils/validation.js';
+import { registerWrittenReviewRoutes } from './writtenReviews.routes.js';
 
 const uuidSchema = z.uuid();
 const ratingSchema = z.object({ rating: z.number().int().min(bookingRatingScale.minimum).max(bookingRatingScale.maximum) });
@@ -217,6 +218,8 @@ export function createTrustRouter({ pool }) {
       return next(error);
     }
   });
+
+  registerWrittenReviewRoutes(router, pool);
 
   return router;
 }

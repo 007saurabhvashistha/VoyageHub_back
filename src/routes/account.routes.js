@@ -122,6 +122,15 @@ async function buildExport(pool, auth) {
         [organizationId],
       ),
     ]);
+    // Written reviews are organization-authored text: the reviews it wrote and the replies it wrote, with moderation status.
+    const writtenReviews = await pool.query(
+      `SELECT review.award_id, review.rating, review.comment, review.comment_status, review.comment_submitted_at, review.comment_updated_at,
+              review.reply, review.reply_status, review.reply_submitted_at, review.reviewer_organization_id = $1 AS written_by_organization
+       FROM organization_reviews review
+       WHERE (review.reviewer_organization_id = $1 AND review.comment IS NOT NULL) OR (review.reviewee_organization_id = $1 AND review.reply IS NOT NULL)
+       ORDER BY review.created_at`,
+      [organizationId],
+    );
     const itemsByOffer = new Map();
     for (const item of lineItems.rows) itemsByOffer.set(item.offer_id, [...(itemsByOffer.get(item.offer_id) ?? []), exportRecord(item, exportFields.lineItem)]);
     const optionsByOffer = new Map();
@@ -139,6 +148,12 @@ async function buildExport(pool, auth) {
       attachments: attachments.rows,
       hotelInventory: inventory.rows,
       verificationDocuments: documents.rows,
+      writtenReviews: writtenReviews.rows.filter((row) => row.written_by_organization && row.comment).map((row) => ({
+        awardId: row.award_id, rating: row.rating, comment: row.comment, status: row.comment_status, submittedAt: row.comment_submitted_at, updatedAt: row.comment_updated_at,
+      })),
+      writtenReviewReplies: writtenReviews.rows.filter((row) => !row.written_by_organization && row.reply).map((row) => ({
+        awardId: row.award_id, reply: row.reply, status: row.reply_status, submittedAt: row.reply_submitted_at,
+      })),
     };
   }
   return data;

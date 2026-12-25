@@ -6,6 +6,7 @@ import { offerSchemaFor, replaceLineItems, replaceOptions } from '../../services
 import { parseWith } from '../../utils/validation.js';
 import { convertMinorUnits, loadComparisonRates } from '../../services/comparisonRates.js';
 import { fail, notify } from './shared.js';
+import { recordOrganizationEvent } from '../../services/organizationAudit.js';
 import { aviatCrmExportSchema } from './schemas.js';
 import { uuidPattern, parseTripVersion, dateText } from '../../services/marketplaceRequests.js';
 import { offerDto, loadOfferParts, recordOfferRevision, requestFactsOf } from '../../services/marketplaceOffers.js';
@@ -308,6 +309,7 @@ export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItin
       }
       const parts = await loadOfferParts(client, [oldOffer.id]);
       const revisedTitle = answersNegotiation ? 'Seller revised an offer as you asked' : reconfirmed ? 'Seller revised an offer for the changed trip' : 'Seller revised an offer';
+      await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'offer.revised', details: { offerId: oldOffer.id, requestId: oldOffer.request_id, offerKind, answersNegotiation, reconfirmed } });
       await notify(client, oldOffer.agency_organization_id, 'offer_revised', revisedTitle, `${oldOffer.request_id} / ${request.auth.organization_name}`, { offerId: oldOffer.id, requestId: oldOffer.request_id });
       await client.query('COMMIT');
       return response.json({ offer: offerDto(revised.rows[0], { ...parts(oldOffer.id), request: requestFacts }) });
@@ -353,6 +355,7 @@ export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItin
         [offer.id, offer.trip_version],
       );
       const parts = await loadOfferParts(client, [offer.id]);
+      await recordOrganizationEvent(client, { organizationId: request.auth.organization_id, actorUserId: request.auth.user_id, action: 'offer.reconfirmed', details: { offerId: offer.id, requestId: offer.request_id, requestCode: offer.request_code, tripVersion: Number(offer.trip_version) } });
       await notify(client, offer.agency_organization_id, 'offer_reconfirmed', 'Seller re-confirmed an offer', `${offer.request_code} / ${request.auth.organization_name} / Same price for the changed trip`, { offerId: offer.id, requestId: offer.request_id, requestCode: offer.request_code });
       await client.query('COMMIT');
       return response.json({ offer: offerDto(updated.rows[0], { ...parts(offer.id), request: requestFacts }) });

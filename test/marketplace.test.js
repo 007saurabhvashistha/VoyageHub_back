@@ -477,6 +477,11 @@ test('hotel room requests, nightly quotes, and date inventory are persisted and 
   assert.equal(roomQuote.response.status, 201);
   assert.equal(roomQuote.body.offer.kind, 'hotel_room');
   assert.equal(roomQuote.body.offer.ratePerNightMinor, 18500);
+  const hotelAudit = await pool.query("SELECT organization_id, actor_user_id, details FROM organization_audit_events WHERE action = 'offer.submitted'");
+  assert.equal(hotelAudit.rowCount, 1);
+  assert.equal(hotelAudit.rows[0].organization_id, hotelier.session.organization.id);
+  assert.equal(hotelAudit.rows[0].actor_user_id, hotelier.session.user.id);
+  assert.deepEqual([hotelAudit.rows[0].details.offerId, hotelAudit.rows[0].details.requestId, hotelAudit.rows[0].details.offerKind], [roomQuote.body.offer.id, roomRequest.body.request.id, 'hotel_room']);
   const ownQuotes = await api(baseUrl, '/v1/marketplace/offers', hotelier);
   assert.equal(ownQuotes.body.offers.length, 1);
   assert.equal(ownQuotes.body.offers[0].roomType, 'Garden Suite');
@@ -585,6 +590,19 @@ test('request detail, decline, offer revision history, withdrawal, and close are
 
   const withdrawn = await api(baseUrl, `/v1/marketplace/offers/${submitted.body.offer.id}/withdraw`, dmc, { method: 'POST', body: {} });
   assert.equal(withdrawn.body.status, 'withdrawn');
+  const offerAudit = await pool.query("SELECT organization_id, actor_user_id, action, details FROM organization_audit_events WHERE action LIKE 'offer.%' ORDER BY created_at");
+  assert.deepEqual(offerAudit.rows.map((row) => row.action), ['offer.submitted', 'offer.revised', 'offer.withdrawn']);
+  for (const row of offerAudit.rows) {
+    assert.equal(row.organization_id, dmc.session.organization.id);
+    assert.equal(row.actor_user_id, dmc.session.user.id);
+    assert.equal(row.details.offerId, submitted.body.offer.id);
+    assert.equal(row.details.requestId, firstDraft.body.request.id);
+  }
+  assert.equal(offerAudit.rows[0].details.offerKind, 'land_package');
+  assert.equal(offerAudit.rows[1].details.reconfirmed, false);
+  // Withdrawing an offer that is no longer active writes no audit row.
+  assert.equal((await api(baseUrl, `/v1/marketplace/offers/${submitted.body.offer.id}/withdraw`, dmc, { method: 'POST', body: {} })).response.status, 404);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS count FROM organization_audit_events WHERE action = 'offer.withdrawn'")).rows[0].count, 1);
   const close = await api(baseUrl, `/v1/marketplace/requests/${firstDraft.body.request.id}/close`, agency, { method: 'POST', body: {} });
   assert.equal(close.body.status, 'closed');
   const closedSellerDetail = await api(baseUrl, `/v1/marketplace/requests/${firstDraft.body.request.id}`, dmc);
@@ -1043,7 +1061,8 @@ test('reference data comes from standard sources and team roles gate invitations
   assert.equal((await api(baseUrl, '/v1/marketplace/requests', staff)).response.status, 401);
 
   const audit = await api(baseUrl, '/v1/organization/audit-events', owner);
-  assert.deepEqual(audit.body.events.map((event) => event.action).sort(), ['invitation.accepted', 'invitation.created', 'member.removed', 'member.role_changed']);
+  assert.deepEqual(audit.body.events.map((event) => event.action).filter((action) => !action.startsWith('auth.')).sort(), ['invitation.accepted', 'invitation.created', 'member.removed', 'member.role_changed']);
+  assert.ok(audit.body.events.some((event) => event.action === 'auth.signed_in'));
 });
 
 test('existing users can accept a second organization invitation and switch only among their memberships', async (context) => {
@@ -1717,6 +1736,10 @@ test('changing published trip details makes sellers re-confirm before an offer c
   assert.equal((await reconfirm(dmc, dmcOfferId, { trip_version: 2 })).body.error.code, 'OFFER_ALREADY_CONFIRMED');
   assert.equal((await api(baseUrl, `/v1/marketplace/offers/${dmcOfferId}/revisions`, dmc)).body.revisions[0].snapshot.confirmedTripVersion, 1);
   assert.ok((await api(baseUrl, '/v1/notifications', agency)).body.notifications.some((item) => item.type === 'offer_reconfirmed'));
+  const reconfirmAudit = await pool.query("SELECT organization_id, details FROM organization_audit_events WHERE action = 'offer.reconfirmed'");
+  assert.equal(reconfirmAudit.rowCount, 1);
+  assert.equal(reconfirmAudit.rows[0].organization_id, dmc.session.organization.id);
+  assert.deepEqual([reconfirmAudit.rows[0].details.offerId, reconfirmAudit.rows[0].details.tripVersion], [dmcOfferId, 2]);
 
   const hotelRevision = { total_minor: 195000, currency: 'JPY', inclusions: [], exclusions: [], validity_until: validityUntil };
   const revise = (body) => api(baseUrl, `/v1/marketplace/offers/${hotelOfferId}`, hotel, { method: 'PUT', body });
