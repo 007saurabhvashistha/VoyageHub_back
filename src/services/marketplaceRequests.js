@@ -248,6 +248,8 @@ export function requestDto(row) {
     requirementType: row.requirement_type,
     destinations: row.stops ?? [],
     destinationUnresolved: Boolean(row.destination_unresolved),
+    externalReference: row.external_reference ?? null,
+    importedAt: row.imported_at ?? null,
     awardedAt: row.awarded_at ?? null,
     awardUndoUntil: row.awarded_at && row.award_undoable ? new Date(new Date(row.awarded_at).getTime() + config.awards.undoWindowMs).toISOString() : null,
   };

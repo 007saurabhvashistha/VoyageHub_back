@@ -13,10 +13,10 @@ function dateRange(startDate, endDate) {
   return dates;
 }
 
-export async function createHotelRoomHold(client, {
-  awardId, organizationId, propertyId, requestId, offerId, roomType, rooms, startDate, endDate,
-}) {
-  if (!propertyId || !startDate || !endDate) return { hold: null, reason: 'inventory_not_date_specific' };
+// Checks stop-sell blocks and configured inventory for every night, locking the inventory rows.
+// excludeAwardId leaves that award's own hold out of the reserved count, so a booking can move within nights it holds.
+// Returns { error }, { configured: false } when the room type has no inventory for any night, or { configured: true }.
+async function checkRoomAvailability(client, { organizationId, roomType, rooms, startDate, endDate, excludeAwardId = null }) {
   const dates = dateRange(startDate, endDate);
   if (!dates.length) return { error: [409, 'HOTEL_DATES_UNAVAILABLE', 'Exact travel dates are required to hold hotel rooms.'] };
 
@@ -42,7 +42,7 @@ export async function createHotelRoomHold(client, {
      ORDER BY inventory_date FOR UPDATE`,
     [organizationId, roomType, startDate, endDate],
   );
-  if (!inventory.rowCount) return { hold: null, reason: 'inventory_not_configured' };
+  if (!inventory.rowCount) return { configured: false };
   const byDate = new Map(inventory.rows.map((row) => [row.inventory_date, Number(row.available_rooms)]));
   if (dates.some((date) => !byDate.has(date))) return { error: [409, 'ROOMS_UNAVAILABLE', 'The hotel has not configured room availability for every requested night.'] };
 
@@ -52,13 +52,24 @@ export async function createHotelRoomHold(client, {
        FROM hotel_room_holds
        WHERE organization_id = $1 AND room_type = $2
          AND (status IN ('confirmed', 'booked') OR (status = 'held' AND expires_at > NOW()))
-         AND start_date <= $3 AND end_date > $3`,
-      [organizationId, roomType, date],
+         AND start_date <= $3 AND end_date > $3
+         AND ($4::uuid IS NULL OR award_id <> $4::uuid)`,
+      [organizationId, roomType, date, excludeAwardId],
     );
     if (byDate.get(date) - Number(reserved.rows[0].rooms) < rooms) {
       return { error: [409, 'ROOMS_UNAVAILABLE', `Not enough ${roomType} rooms remain available for ${date}.`] };
     }
   }
+  return { configured: true };
+}
+
+export async function createHotelRoomHold(client, {
+  awardId, organizationId, propertyId, requestId, offerId, roomType, rooms, startDate, endDate,
+}) {
+  if (!propertyId || !startDate || !endDate) return { hold: null, reason: 'inventory_not_date_specific' };
+  const availability = await checkRoomAvailability(client, { organizationId, roomType, rooms, startDate, endDate });
+  if (availability.error) return { error: availability.error };
+  if (!availability.configured) return { hold: null, reason: 'inventory_not_configured' };
 
   const holdMinutes = await getSetting(client, 'hotel_room_hold_minutes');
   const expiresAt = new Date(Date.now() + holdMinutes * 60 * 1000);
@@ -81,6 +92,36 @@ export async function createHotelRoomHold(client, {
     [randomUUID(), awardId, organizationId, propertyId, requestId, offerId, roomType, rooms, startDate, endDate, expiresAt],
   );
   return { hold: created.rows[0] };
+}
+
+/**
+ * Moves an award's active room hold to new dates and/or room count after an accepted booking change.
+ * The new nights are re-checked with this award's own hold left out of the reserved count. The status is kept.
+ * Returns { hold: null } when the award has no active hold (no date-specific inventory), { error } when the
+ * rooms cannot be held, or { hold } with the moved row. Run inside the caller's transaction.
+ */
+export async function moveHotelRoomHold(client, { awardId, rooms, startDate, endDate }) {
+  const current = await client.query(
+    `SELECT id, organization_id, room_type, rooms, start_date::text AS start_date, end_date::text AS end_date
+     FROM hotel_room_holds
+     WHERE award_id = $1 AND (status IN ('confirmed', 'booked') OR (status = 'held' AND expires_at > NOW()))
+     FOR UPDATE`,
+    [awardId],
+  );
+  if (!current.rowCount) return { hold: null };
+  const hold = current.rows[0];
+  const next = { rooms: rooms ?? hold.rooms, startDate: startDate ?? hold.start_date, endDate: endDate ?? hold.end_date };
+  if (next.rooms === hold.rooms && next.startDate === hold.start_date && next.endDate === hold.end_date) return { hold };
+  const availability = await checkRoomAvailability(client, {
+    organizationId: hold.organization_id, roomType: hold.room_type, ...next, excludeAwardId: awardId,
+  });
+  if (availability.error) return { error: availability.error };
+  if (!availability.configured) return { error: [409, 'ROOMS_UNAVAILABLE', 'The hotel has not configured room availability for the new nights.'] };
+  const moved = await client.query(
+    'UPDATE hotel_room_holds SET rooms = $2, start_date = $3, end_date = $4 WHERE id = $1 RETURNING *',
+    [hold.id, next.rooms, next.startDate, next.endDate],
+  );
+  return { hold: moved.rows[0] };
 }
 
 export async function confirmHotelRoomHold(client, awardId) {

@@ -8,6 +8,7 @@ import { fail, notify } from './shared.js';
 import { offerLibrarySchema } from './schemas.js';
 import { uuidPattern, parseTripVersion } from '../../services/marketplaceRequests.js';
 import { offerDto, loadOfferParts } from '../../services/marketplaceOffers.js';
+import { findStayBlock, offeredRoomTypes, stayBlockedError } from '../../services/hotelBlockedDates.js';
 
 // Seller decline, offer submission and the offer library.
 export function registerOfferSubmissionRoutes(router, { pool }) {
@@ -54,6 +55,7 @@ export function registerOfferSubmissionRoutes(router, { pool }) {
       const target = await client.query(
         `SELECT r.id, r.agency_organization_id, r.request_code, r.destination, r.services, r.response_deadline,
                 r.adults, r.children, r.nights, r.room_count, r.trip_version, r.requirement_type,
+                r.travel_start_date::text AS stay_start_date, r.travel_end_date::text AS stay_end_date,
                 t.match_type, t.matching_property_ids
          FROM request_targets t JOIN marketplace_requests r ON r.id = t.request_id
          WHERE t.request_id = $1 AND t.seller_organization_id = $2 AND t.declined_at IS NULL AND r.status = 'open'
@@ -94,6 +96,12 @@ export function registerOfferSubmissionRoutes(router, { pool }) {
         if (Number(ownOffers.rows[0].total) >= perOrganization) {
           await client.query('ROLLBACK');
           return fail(response, 409, 'OFFER_ALREADY_SUBMITTED', `Your organization can send at most ${perOrganization} offer(s) for this request.`);
+        }
+        // A stop-sell block added after matching still applies: the hotel cannot quote nights it has blocked.
+        const block = await findStayBlock(client, request.auth.organization_id, offeredRoomTypes(offerInput), target.rows[0].stay_start_date, target.rows[0].stay_end_date);
+        if (block) {
+          await client.query('ROLLBACK');
+          return fail(response, ...stayBlockedError(block));
         }
       }
       const offerLimit = await getMaxOffersPerRequest(client);

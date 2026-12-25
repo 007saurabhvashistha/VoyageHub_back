@@ -4,9 +4,9 @@ import multer from 'multer';
 import { z } from 'zod';
 import { config } from '../config/index.js';
 import { capabilities } from '../config/referenceData.js';
-import { guestAccessWindow, openGuestDetails, parseGuestDetails, sealGuestDetails } from '../services/bookingGuestDetails.js';
+import { addDays, guestAccessWindow, openGuestDetails, parseGuestDetails, sealGuestDetails } from '../services/bookingGuestDetails.js';
 import { bookingChangeResponseSchema, bookingChangeSchema, bookingChangeDto, loadBookingChanges } from '../services/bookingChanges.js';
-import { bookHotelRoomHold, confirmHotelRoomHold, createHotelRoomHold, releaseHotelRoomHold } from '../services/hotelRoomHolds.js';
+import { bookHotelRoomHold, confirmHotelRoomHold, createHotelRoomHold, moveHotelRoomHold, releaseHotelRoomHold } from '../services/hotelRoomHolds.js';
 import { recordOrganizationEvent } from '../services/organizationAudit.js';
 import { organizationIsActive } from '../services/organizationLifecycle.js';
 import { requireCapability } from '../services/permissions.js';
@@ -344,6 +344,12 @@ export function createBookingRouter({ pool, storage = null, guestDataEncryptionK
         if (sender === me) return { error: [403, 'CHANGE_SELF_RESPONSE', 'The other party must answer your request.'] };
         if (!confirmedStatuses.includes(change.booking_status)) return { error: [409, 'BOOKING_NOT_CHANGEABLE', 'This booking is no longer changeable.'] };
         if (accept && change.change_type === 'amendment') {
+          const proposed = change.proposed_changes;
+          if (proposed.travel_start_date || proposed.room_count != null) {
+            // A date-specific hotel hold moves with the booking; refuse (and roll back) when the new nights cannot be held.
+            const moved = await moveHotelRoomHold(client, { awardId, rooms: proposed.room_count, startDate: proposed.travel_start_date, endDate: proposed.travel_end_date });
+            if (moved.error) return { error: moved.error };
+          }
           const sealed = await client.query('SELECT ciphertext, version FROM booking_guest_details WHERE award_id = $1 AND purged_at IS NULL', [awardId]);
           if (sealed.rowCount) {
             if (!guestDataEncryptionKey) return { error: [503, 'GUEST_DATA_ENCRYPTION_NOT_CONFIGURED', 'Guest details cannot be amended until guest-data encryption is configured.'] };
@@ -354,13 +360,16 @@ export function createBookingRouter({ pool, storage = null, guestDataEncryptionK
             }
             if (change.proposed_changes.travel_start_date) guestDetails.arrival.date = change.proposed_changes.travel_start_date;
             if (change.proposed_changes.travel_end_date) guestDetails.departure.date = change.proposed_changes.travel_end_date;
-            const tripEndDate = change.proposed_changes.travel_end_date ?? guestDetails.departure.date;
+            // Month-only bookings: a nights-only change moves departure (and so the retention date) from the arrival date.
+            const nightsOnly = change.proposed_changes.nights != null && !change.proposed_changes.travel_end_date;
+            if (nightsOnly) guestDetails.departure.date = addDays(guestDetails.arrival.date, change.proposed_changes.nights);
+            const tripEndDate = guestDetails.departure.date;
             const updatedGuests = await client.query(
               `UPDATE booking_guest_details SET ciphertext = $2, trip_end_date = $3, version = version + 1,
                  updated_by = $4, updated_at = NOW() WHERE award_id = $1 AND purged_at IS NULL RETURNING version`,
               [awardId, sealGuestDetails(awardId, guestDetails, guestDataEncryptionKey), tripEndDate, request.auth.user_id],
             );
-            if (change.proposed_changes.travel_end_date) await logAccess(client, { awardId, organizationId: me, userId: request.auth.user_id, action: 'corrected', details: { version: updatedGuests.rows[0].version, changeId, reason: 'Accepted booking amendment' } });
+            if (change.proposed_changes.travel_end_date || nightsOnly) await logAccess(client, { awardId, organizationId: me, userId: request.auth.user_id, action: 'corrected', details: { version: updatedGuests.rows[0].version, changeId, reason: 'Accepted booking amendment' } });
           }
         }
         const status = accept ? 'accepted' : 'declined';

@@ -15,6 +15,7 @@ const proposedChangesSchema = z.object({
   const hasEnd = changes.travel_end_date != null;
   if (hasStart !== hasEnd) context.addIssue({ code: 'custom', message: 'Provide both new travel dates.', path: ['travel_end_date'] });
   if ((hasStart || hasEnd) && changes.nights == null) context.addIssue({ code: 'custom', message: 'Provide the number of nights with new travel dates.', path: ['nights'] });
+  if (hasStart && changes.travel_start_date < new Date().toISOString().slice(0, 10)) context.addIssue({ code: 'custom', message: 'New travel dates cannot be in the past.', path: ['travel_start_date'] });
   if (hasStart && hasEnd && changes.travel_end_date <= changes.travel_start_date) context.addIssue({ code: 'custom', message: 'Departure must be after arrival.', path: ['travel_end_date'] });
   if (hasStart && hasEnd && changes.nights != null) {
     const days = (Date.parse(`${changes.travel_end_date}T00:00:00Z`) - Date.parse(`${changes.travel_start_date}T00:00:00Z`)) / 86400000;

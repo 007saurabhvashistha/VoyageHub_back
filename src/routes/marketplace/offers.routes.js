@@ -9,6 +9,7 @@ import { fail, notify } from './shared.js';
 import { aviatCrmExportSchema } from './schemas.js';
 import { uuidPattern, parseTripVersion, dateText } from '../../services/marketplaceRequests.js';
 import { offerDto, loadOfferParts, recordOfferRevision, requestFactsOf } from '../../services/marketplaceOffers.js';
+import { findStayBlock, offeredRoomTypes, stayBlockedError } from '../../services/hotelBlockedDates.js';
 
 // Offer comparison, shortlist, detail, CRM export, revisions, edits and reconfirmation.
 export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItineraryCreate }) {
@@ -243,6 +244,7 @@ export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItin
       const current = await client.query(
         `SELECT f.*, r.agency_organization_id, r.response_deadline, r.adults, r.children, r.nights,
                 r.room_count AS request_room_count, r.trip_version, r.status AS request_status,
+                r.travel_start_date::text AS stay_start_date, r.travel_end_date::text AS stay_end_date,
                 (SELECT n.id FROM offer_negotiations n WHERE n.offer_id = f.id AND n.status = 'open') AS open_negotiation_id
          FROM offers f JOIN marketplace_requests r ON r.id = f.request_id
          WHERE f.id = $1 AND f.seller_organization_id = $2 AND r.status IN ('open', 'closed')
@@ -267,6 +269,14 @@ export function registerOfferRoutes(router, { pool, comparisonRateFetch, crmItin
       if (acknowledgedTripVersion != null && acknowledgedTripVersion !== Number(oldOffer.trip_version)) {
         await client.query('ROLLBACK');
         return fail(response, 409, 'TRIP_CHANGED', 'The agency changed the trip details again. Review the latest details before revising.');
+      }
+      if (offerKind === 'hotel_room') {
+        // A revised hotel offer cannot quote nights the hotel has blocked since it first offered.
+        const block = await findStayBlock(client, request.auth.organization_id, offeredRoomTypes(offerInput), oldOffer.stay_start_date, oldOffer.stay_end_date);
+        if (block) {
+          await client.query('ROLLBACK');
+          return fail(response, ...stayBlockedError(block));
+        }
       }
       // A revision only re-confirms the offer when the seller says which trip version it priced.
       const confirmedTripVersion = acknowledgedTripVersion ?? oldOffer.confirmed_trip_version;

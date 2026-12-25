@@ -43,7 +43,7 @@ const guestDetailsSchema = z.object({
   if (containsContactDetails(...text)) issue('Guest details must not contain phone numbers, email addresses or links. The agency stays the contact point.', ['guests']);
 });
 
-function addDays(dateText, days) {
+export function addDays(dateText, days) {
   return new Date(Date.parse(`${dateText}T00:00:00Z`) + days * dayMs).toISOString().slice(0, 10);
 }
 
