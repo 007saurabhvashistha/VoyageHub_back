@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { getMaxOffersPerRequest, getSetting } from '../../services/platformSettings.js';
 import { requireCapability } from '../../services/permissions.js';
 import { audienceFor, capabilities } from '../../config/referenceData.js';
+import { config } from '../../config/index.js';
 import { offerSchemaFor, replaceLineItems, replaceOptions } from '../../services/offerInput.js';
 import { parseWith } from '../../utils/validation.js';
 import { fail, notify } from './shared.js';
+import { listWindow, pageRows, windowedQuery } from '../../utils/pagination.js';
 import { recordOrganizationEvent } from '../../services/organizationAudit.js';
 import { offerLibrarySchema } from './schemas.js';
 import { uuidPattern, parseTripVersion } from '../../services/marketplaceRequests.js';
@@ -13,7 +15,7 @@ import { findStayBlock, offeredRoomTypes, stayBlockedError } from '../../service
 import { applyOfferBillingRules } from '../../services/billing/service.js';
 
 // Seller decline, offer submission and the offer library.
-export function registerOfferSubmissionRoutes(router, { pool }) {
+export function registerOfferSubmissionRoutes(router, { pool, writeLimiter }) {
   router.post('/requests/:requestId/decline', requireCapability(capabilities.offerWrite), async (request, response, next) => {
     if (!['dmc', 'hotelier'].includes(request.auth.business_type)) return fail(response, 403, 'ROLE_FORBIDDEN', 'Only matched sellers can decline a request.');
     const reason = typeof request.body?.reason === 'string' ? request.body.reason.trim() : '';
@@ -157,21 +159,27 @@ export function registerOfferSubmissionRoutes(router, { pool }) {
   router.get('/offer-library', async (request, response, next) => {
     if (request.auth.business_type !== 'dmc') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only DMCs can access the offer library.');
     try {
-      const result = await pool.query(
-        'SELECT id, library_type, name, payload, created_at, updated_at FROM dmc_offer_library WHERE organization_id = $1 ORDER BY updated_at DESC, name',
+      const window = listWindow(request.query);
+      const result = await pool.query(...windowedQuery(
+        'SELECT id, library_type, name, payload, created_at, updated_at FROM dmc_offer_library WHERE organization_id = $1 ORDER BY updated_at DESC, name, id',
         [request.auth.organization_id],
-      );
-      return response.json({ items: result.rows.map((row) => ({ id: row.id, type: row.library_type, name: row.name, payload: row.payload, createdAt: row.created_at, updatedAt: row.updated_at })) });
+        window,
+      ));
+      return response.json({ items: pageRows(response, result.rows, window).map((row) => ({ id: row.id, type: row.library_type, name: row.name, payload: row.payload, createdAt: row.created_at, updatedAt: row.updated_at })) });
     } catch (error) {
       return next(error);
     }
   });
 
-  router.post('/offer-library', requireCapability(capabilities.offerWrite), async (request, response, next) => {
+  router.post('/offer-library', requireCapability(capabilities.offerWrite), writeLimiter, async (request, response, next) => {
     if (request.auth.business_type !== 'dmc') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only DMCs can save offer drafts and templates.');
     const input = parseWith(offerLibrarySchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);
     try {
+      const count = await pool.query('SELECT COUNT(*)::int AS total FROM dmc_offer_library WHERE organization_id = $1', [request.auth.organization_id]);
+      if (count.rows[0].total >= config.marketplaceCaps.offerLibraryItems) {
+        return fail(response, 409, 'OFFER_LIBRARY_LIMIT_REACHED', `Your organization can save up to ${config.marketplaceCaps.offerLibraryItems} offer drafts and templates. Delete one before saving another.`);
+      }
       const result = await pool.query(
         `INSERT INTO dmc_offer_library (id, organization_id, library_type, name, payload)
          VALUES ($1, $2, $3, $4, $5) RETURNING id, library_type, name, payload, created_at, updated_at`,

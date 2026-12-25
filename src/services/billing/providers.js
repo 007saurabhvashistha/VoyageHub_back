@@ -4,6 +4,8 @@
 export async function createRazorpayAdapter(settings) {
   const { default: Razorpay } = await import('razorpay');
   const client = new Razorpay({ key_id: settings.keyId, key_secret: settings.keySecret });
+  // The SDK's axios client has no timeout by default; match the Stripe adapter's 20 s.
+  if (client.api?.rq?.defaults) client.api.rq.defaults.timeout = 20000;
   return {
     name: 'razorpay',
     keyId: settings.keyId,

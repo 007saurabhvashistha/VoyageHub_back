@@ -23,9 +23,9 @@ import { billingConfig as defaultBillingConfig } from './services/billing/config
 import { createBillingProviders } from './services/billing/providers.js';
 import { createWhatsAppRouter, createWhatsAppWebhookRouter } from './routes/whatsapp.routes.js';
 import { config } from './config/index.js';
-import { accessLog, applyHttpSecurity, logRequestFailure, requestId } from './utils/httpSecurity.js';
+import { accessLog, applyHttpSecurity, isTransientDatabaseError, logRequestFailure, requestId } from './utils/httpSecurity.js';
 import { logger as defaultLogger } from './utils/logger.js';
-import { instrumentDatabase, requestMetrics, requestMetricsSettings } from './utils/requestMetrics.js';
+import { configureSlowQueryLog, instrumentDatabase, requestMetrics, requestMetricsSettings } from './utils/requestMetrics.js';
 import { responseCompression } from './utils/responseCompression.js';
 
 export function createApp({ pool = null, secureCookies = process.env.NODE_ENV === 'production', cookieName = process.env.SESSION_COOKIE_NAME ?? 'lead_exchange_session', emailDelivery = null, tokenEncryptionKey = null, mfaEncryptionKey = null, storage = null, guestDataEncryptionKey = null, webhookEncryptionKey = null, webhookAllowInsecureUrls = undefined, emailVerificationRequired = undefined, comparisonRateFetch = globalThis.fetch, crmItineraryCreate = undefined, marketplaceReadRateLimit = undefined, allowedOrigins = config.http.allowedOrigins, trustedProxies = config.http.trustedProxies, corsAllowedOrigins = undefined, trustProxyHops = undefined, logger = defaultLogger, logRequests = false, whatsapp = null, billingProviders = null, billingConfig = null, metrics = requestMetricsSettings() } = {}) {
@@ -34,6 +34,7 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   app.disable('x-powered-by');
   // Server-Timing (total and database time) and per-request query counts; see docs/runbooks/load-testing.md.
   instrumentDatabase(pool);
+  configureSlowQueryLog({ logger });
   app.use(requestMetrics(metrics));
   app.use(requestId());
   if (logRequests) app.use(accessLog(logger, { queryCount: metrics.queryCount }));
@@ -118,16 +119,26 @@ export function createApp({ pool = null, secureCookies = process.env.NODE_ENV ==
   });
 
   app.use((error, request, response, _next) => {
+    // invalid_text_representation: a malformed value such as a non-UUID path parameter reached Postgres.
+    // It is a client input problem, so answer 400 without echoing the database message.
+    if (error?.code === '22P02') {
+      logRequestFailure(logger, request, error, 400);
+      if (response.headersSent) return response.destroy();
+      return response.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'One of the identifiers or values in this request is not valid.' } });
+    }
     const status = error.type === 'entity.too.large' ? 413
       : error.type === 'entity.parse.failed' ? 400
         : error.type === 'encoding.unsupported' || error.type === 'charset.unsupported' ? 415
-          : 500;
+          : isTransientDatabaseError(error) ? 503
+            : 500;
     logRequestFailure(logger, request, error, status);
     if (response.headersSent) return response.destroy();
     const code = status === 413 ? 'PAYLOAD_TOO_LARGE'
       : status === 400 ? 'INVALID_JSON'
         : status === 415 ? 'UNSUPPORTED_ENCODING'
-          : 'INTERNAL_ERROR';
+          : status === 503 ? 'SERVICE_UNAVAILABLE'
+            : 'INTERNAL_ERROR';
+    if (status === 503) response.set('Retry-After', '5');
     return response.status(status).json({
       error: {
         code,

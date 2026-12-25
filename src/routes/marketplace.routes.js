@@ -22,6 +22,13 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
   const marketplaceReadLimiter = createRateLimiter(marketplaceReadRateLimit, 'Too many marketplace reads. Try again shortly.', {
     keyGenerator: (request) => request.auth.organization_id,
   });
+  // Write limiters are keyed per user so one member cannot exhaust an organization's allowance.
+  const writeLimiter = createRateLimiter(config.rateLimits.marketplaceWrite, 'Too many saves. Try again shortly.', {
+    keyGenerator: (request) => request.auth.user_id,
+  });
+  const messageLimiter = createRateLimiter(config.rateLimits.message, 'Too many messages. Try again shortly.', {
+    keyGenerator: (request) => request.auth.user_id,
+  });
   router.use((request, response, next) => loadSession(pool, request, response, next));
   router.use(requireMfaForPlatformAdmin);
   router.use((request, response, next) => requireActiveAccount(pool, request, response, next));
@@ -29,7 +36,7 @@ export function createMarketplaceRouter({ pool, storage = null, comparisonRateFe
   router.use((request, response, next) => request.method === 'GET' ? next() : requireCsrf(request, response, next));
 
   // Registration order matters: every group adds its routes to this one router in the original order.
-  const deps = { pool, storage, comparisonRateFetch, crmItineraryCreate, reportLimiter };
+  const deps = { pool, storage, comparisonRateFetch, crmItineraryCreate, reportLimiter, writeLimiter, messageLimiter };
   registerSellerRoutes(router, deps);
   registerRequestQueryRoutes(router, deps);
   registerRequestTemplateRoutes(router, deps);

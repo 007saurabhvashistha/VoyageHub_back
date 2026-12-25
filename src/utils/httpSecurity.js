@@ -123,7 +123,7 @@ export function applyHttpSecurity(app, { allowedOrigins = [], trustedProxies = [
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Request-Id', 'X-Requested-With'],
-    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After', 'Server-Timing'],
+    exposedHeaders: ['X-Correlation-ID', 'X-Request-ID', 'RateLimit', 'RateLimit-Policy', 'Retry-After', 'Server-Timing', 'X-Next-Offset'],
   }));
 }
 
@@ -132,4 +132,18 @@ export function logRequestFailure(logger, request, error, status) {
   const databaseCode = typeof error.code === 'string' && /^[0-9]{2}[A-Z0-9]{3}$/.test(error.code) ? error.code : undefined;
   const route = typeof request.route?.path === 'string' ? request.route.path : 'middleware';
   logger.error('API request failed.', { correlationId: request.correlationId, requestId: request.id, status, category, databaseCode, route });
+}
+
+// Database failures a client can retry: lost or refused connections, pool exhaustion, statement timeouts,
+// server shutdown, serialization failures and deadlocks. They map to 503 with Retry-After; any other
+// database error stays a 500. Neither response contains database details.
+const transientSqlStates = new Set(['57014', '57P01', '57P02', '57P03', '53300', '40001', '40P01']);
+const transientNetworkCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN']);
+
+export function isTransientDatabaseError(error) {
+  if (!error || typeof error !== 'object') return false;
+  const code = typeof error.code === 'string' ? error.code : '';
+  if (transientSqlStates.has(code) || code.startsWith('08') || transientNetworkCodes.has(code)) return true;
+  const message = typeof error.message === 'string' ? error.message : '';
+  return /^(timeout exceeded when trying to connect|Connection terminated)/.test(message);
 }

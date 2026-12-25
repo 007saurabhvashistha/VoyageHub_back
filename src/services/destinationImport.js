@@ -9,7 +9,8 @@ const maxNameLength = 120;
 const chunkBytes = 1 << 20;
 
 async function download(fetchImpl, dumpUrl, path) {
-  const response = await fetchImpl(`${dumpUrl}/${path}`);
+  // Country dumps are tens of MB; the timeout only stops a stalled download from hanging the import.
+  const response = await fetchImpl(`${dumpUrl}/${path}`, { signal: AbortSignal.timeout(10 * 60 * 1000) });
   if (!response.ok) throw new Error(`GeoNames download failed for ${path} (HTTP ${response.status}).`);
   return new Uint8Array(await response.arrayBuffer());
 }

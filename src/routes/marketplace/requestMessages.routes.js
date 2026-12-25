@@ -7,7 +7,7 @@ import { loadAttachments } from '../../services/marketplaceAttachments.js';
 import { fail, notify } from './shared.js';
 
 // Request conversations between agency and sellers.
-export function registerRequestMessageRoutes(router, { pool }) {
+export function registerRequestMessageRoutes(router, { pool, messageLimiter }) {
   router.get('/requests/:requestId/messages', async (request, response, next) => {
     const sellerOrganizationId = request.auth.business_type === 'agency'
       ? request.query.seller_organization_id
@@ -50,7 +50,7 @@ export function registerRequestMessageRoutes(router, { pool }) {
     }
   });
 
-  router.post('/requests/:requestId/messages', requireCapability(capabilities.messageWrite), async (request, response, next) => {
+  router.post('/requests/:requestId/messages', requireCapability(capabilities.messageWrite), messageLimiter, async (request, response, next) => {
     const sellerOrganizationId = request.auth.business_type === 'agency'
       ? request.body?.seller_organization_id
       : request.auth.organization_id;

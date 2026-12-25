@@ -21,25 +21,46 @@ export function currentRequestMetrics() {
   return storage.getStore() ?? null;
 }
 
-function track(run) {
+// Optional slow-query log (PERF_SLOW_QUERY_MS): the first 160 characters of the SQL text, never the values.
+let slowQueryMs = Number(process.env.PERF_SLOW_QUERY_MS ?? 0) || 0;
+let slowQueryLogger = null;
+export function configureSlowQueryLog({ thresholdMs = slowQueryMs, logger = slowQueryLogger } = {}) {
+  slowQueryMs = thresholdMs;
+  slowQueryLogger = logger;
+}
+
+function queryText(args) {
+  const first = args[0];
+  const text = typeof first === 'string' ? first : typeof first?.text === 'string' ? first.text : '';
+  return text.replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function track(run, args) {
   const store = storage.getStore();
   if (!store) return run();
   const started = performance.now();
   store.dbQueries += 1;
+  const finish = () => {
+    const elapsed = performance.now() - started;
+    store.dbMs += elapsed;
+    if (slowQueryMs > 0 && elapsed >= slowQueryMs && slowQueryLogger) {
+      slowQueryLogger.warn('slow_query', { requestId: store.request?.id ?? null, durationMs: Math.round(elapsed * 10) / 10, sql: queryText(args) });
+    }
+  };
   let result;
   try {
     result = run();
   } catch (error) {
-    store.dbMs += performance.now() - started;
+    finish();
     throw error;
   }
   if (result && typeof result.then === 'function') {
     return result.then(
-      (value) => { store.dbMs += performance.now() - started; return value; },
-      (error) => { store.dbMs += performance.now() - started; throw error; },
+      (value) => { finish(); return value; },
+      (error) => { finish(); throw error; },
     );
   }
-  store.dbMs += performance.now() - started;
+  finish();
   return result;
 }
 
@@ -49,7 +70,7 @@ function instrumentQueryable(target) {
   target.query = function instrumentedQuery(...args) {
     // Callback-style calls are passed through untouched.
     if (typeof args.at(-1) === 'function') return query.apply(this, args);
-    return track(() => query.apply(this, args));
+    return track(() => query.apply(this, args), args);
   };
   Object.defineProperty(target, instrumented, { value: true });
   return target;
@@ -81,7 +102,7 @@ export function serverTimingValue(store, { queryCount = false } = {}) {
 
 export function requestMetrics({ serverTiming = true, queryCount = false } = {}) {
   return (request, response, next) => {
-    const store = { started: performance.now(), dbMs: 0, dbQueries: 0 };
+    const store = { started: performance.now(), dbMs: 0, dbQueries: 0, request };
     request.metrics = store;
     if (serverTiming) {
       const writeHead = response.writeHead;

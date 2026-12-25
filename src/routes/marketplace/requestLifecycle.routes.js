@@ -14,8 +14,8 @@ import { tripChangeSchema, deadlineExtensionSchema, cancelRequestSchema } from '
 import { groupTypes, hotelCategoryValues, requirementTypeValues, uuidPattern, hourMs, validDate, validTrip, validDeadline, validStops, validRequirement, validRequest, tripFields, tripDto, tripChangeDto, requestDto, loadStops, withStops, resolveStops, replaceStops, refreshSellerSnapshotSql } from '../../services/marketplaceRequests.js';
 
 // Request create, audience preview, repost, publish, close, deadline, cancel and trip changes.
-export function registerRequestLifecycleRoutes(router, { pool }) {
-  router.post('/requests', requireCapability(capabilities.requestWrite), async (request, response, next) => {
+export function registerRequestLifecycleRoutes(router, { pool, writeLimiter }) {
+  router.post('/requests', requireCapability(capabilities.requestWrite), writeLimiter, async (request, response, next) => {
     if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can create marketplace requests.');
     const input = validRequest(request.body ?? {});
     if (input.error) return fail(response, 400, input.code ?? 'VALIDATION_ERROR', input.error);
@@ -24,6 +24,11 @@ export function registerRequestLifecycleRoutes(router, { pool }) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      const drafts = await client.query("SELECT COUNT(*)::int AS total FROM marketplace_requests WHERE agency_organization_id = $1 AND status = 'draft'", [request.auth.organization_id]);
+      if (drafts.rows[0].total >= config.marketplaceCaps.draftRequests) {
+        await client.query('ROLLBACK');
+        return fail(response, 409, 'DRAFT_REQUEST_LIMIT_REACHED', `Your organization can keep up to ${config.marketplaceCaps.draftRequests} draft requests. Publish or cancel a draft before creating another.`);
+      }
       const resolved = await resolveStops(client, input.requirementType, input.stops);
       if (resolved.error) {
         await client.query('ROLLBACK');

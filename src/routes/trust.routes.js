@@ -5,6 +5,8 @@ import { loadSession, requireActiveAccount, requireCsrf, requireMfaForPlatformAd
 import { bookingRatingScale, capabilities } from '../config/referenceData.js';
 import { requireCapability } from '../services/permissions.js';
 import { parseWith } from '../utils/validation.js';
+import { config } from '../config/index.js';
+import { createRateLimiter } from '../utils/rateLimit.js';
 import { registerWrittenReviewRoutes } from './writtenReviews.routes.js';
 
 const uuidSchema = z.uuid();
@@ -66,6 +68,9 @@ function disputeDto(row) {
 
 export function createTrustRouter({ pool }) {
   const router = Router();
+  const evidenceLimiter = createRateLimiter(config.rateLimits.disputeEvidence, 'Too much dispute evidence submitted. Try again shortly.', {
+    keyGenerator: (request) => request.auth.user_id,
+  });
   router.use((request, response, next) => loadSession(pool, request, response, next));
   router.use(requireMfaForPlatformAdmin);
   router.use((request, response, next) => requireActiveAccount(pool, request, response, next));
@@ -194,7 +199,7 @@ export function createTrustRouter({ pool }) {
     }
   });
 
-  router.post('/disputes/:disputeId/evidence', requireCapability(capabilities.bookingManage), async (request, response, next) => {
+  router.post('/disputes/:disputeId/evidence', requireCapability(capabilities.bookingManage), evidenceLimiter, async (request, response, next) => {
     if (!uuidSchema.safeParse(request.params.disputeId).success) return fail(response, 404, 'DISPUTE_NOT_FOUND', 'Dispute was not found.');
     const input = parseWith(evidenceSchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);

@@ -3,24 +3,28 @@ import { routingDeclinePrefix } from '../../services/routing.js';
 import { loadOpenNegotiations } from '../../services/offerNegotiations.js';
 import { sellerCanSeeRequest } from '../../services/requestConversations.js';
 import { fail } from './shared.js';
+import { listWindow, pageRows, windowedQuery } from '../../utils/pagination.js';
 import { uuidPattern, tripChangeDto, requestDto, sellerRequestDto, withStops, agencyAwardColumns, sellerResponseStatus } from '../../services/marketplaceRequests.js';
 
 // Request lists, request detail and per-seller response status.
 export function registerRequestQueryRoutes(router, { pool }) {
   router.get('/requests', async (request, response, next) => {
+    // Optional ?limit=&offset= (default 500, max 1000); X-Next-Offset is set when more requests exist.
+    const window = listWindow(request.query);
     try {
       if (request.auth.business_type === 'agency') {
-        const result = await pool.query(
+        const result = await pool.query(...windowedQuery(
             `SELECT r.*, o.name AS agency_name, o.verified_at IS NOT NULL AS agency_verified, ${agencyAwardColumns},
               (SELECT COUNT(*) FROM offers f JOIN seller_profiles p ON p.organization_id = f.seller_organization_id
                WHERE f.request_id = r.id AND p.verification_status = 'approved' AND f.status IN ('submitted', 'shortlisted', 'accepted')) AS offer_count
            FROM marketplace_requests r JOIN organizations o ON o.id = r.agency_organization_id
-           WHERE r.agency_organization_id = $1 ORDER BY r.created_at DESC`,
+           WHERE r.agency_organization_id = $1 ORDER BY r.created_at DESC, r.id DESC`,
           [request.auth.organization_id],
-        );
-        return response.json({ requests: (await withStops(pool, result.rows)).map(requestDto) });
+          window,
+        ));
+        return response.json({ requests: (await withStops(pool, pageRows(response, result.rows, window))).map(requestDto) });
       }
-      const result = await pool.query(
+      const result = await pool.query(...windowedQuery(
         `SELECT r.*, o.name AS agency_name, o.verified_at IS NOT NULL AS agency_verified,
           t.match_type,
           agency_rating.rating_count AS agency_rating_count,
@@ -50,13 +54,15 @@ export function registerRequestQueryRoutes(router, { pool }) {
            WHERE c.request_id = r.id ORDER BY c.trip_version DESC LIMIT 1) change ON TRUE
          WHERE t.seller_organization_id = $1 AND t.declined_at IS NULL
            AND ${sellerCanSeeRequest}
-         ORDER BY r.response_deadline ASC`,
+         ORDER BY r.response_deadline ASC, r.id`,
         [request.auth.organization_id],
-      );
+        window,
+      ));
+      const rows = pageRows(response, result.rows, window);
       const [offerLimit, negotiations, rowsWithStops] = await Promise.all([
         getMaxOffersPerRequest(pool),
-        loadOpenNegotiations(pool, result.rows.map((row) => row.my_offer_id).filter(Boolean)),
-        withStops(pool, result.rows),
+        loadOpenNegotiations(pool, rows.map((row) => row.my_offer_id).filter(Boolean)),
+        withStops(pool, rows),
       ]);
       return response.json({ requests: rowsWithStops.map((row) => ({ ...sellerRequestDto(row, offerLimit), openNegotiation: negotiations.get(row.my_offer_id) ?? null })) });
     } catch (error) {

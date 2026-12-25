@@ -9,15 +9,18 @@ import { createHotelRoomHold } from '../../services/hotelRoomHolds.js';
 import { recordOrganizationEvent } from '../../services/organizationAudit.js';
 import { organizationIsActive } from '../../services/organizationLifecycle.js';
 import { fail, notify } from './shared.js';
+import { listWindow, pageRows, windowedQuery } from '../../utils/pagination.js';
 import { awardSchema, undoAwardSchema } from './schemas.js';
 import { uuidPattern } from '../../services/marketplaceRequests.js';
 
 // Seller offer list and award, undo award, award detail.
 export function registerAwardRoutes(router, { pool }) {
   router.get('/offers', async (request, response, next) => {
+    // Optional ?limit=&offset= (default 500, max 1000); X-Next-Offset is set when more offers exist.
+    const window = listWindow(request.query);
     try {
       if (request.auth.business_type === 'agency') {
-        const agencyOffers = await pool.query(
+        const agencyOffers = await pool.query(...windowedQuery(
             `SELECT f.id, f.request_id, r.request_code, r.destination, f.offer_kind, f.total_minor,
               f.rate_per_night_minor, f.room_type, f.meal_plan, f.currency, f.inclusions,
               f.exclusions, f.validity_until, f.status, f.created_at,
@@ -29,25 +32,28 @@ export function registerAwardRoutes(router, { pool }) {
            JOIN seller_profiles profile ON profile.organization_id = seller.id
            WHERE r.agency_organization_id = $1 AND profile.verification_status = 'approved'
              AND f.status IN ('submitted', 'shortlisted', 'accepted')
-           ORDER BY f.created_at DESC`,
+           ORDER BY f.created_at DESC, f.id DESC`,
           [request.auth.organization_id],
-        );
-        return response.json({ offers: agencyOffers.rows.map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, sellerName: offer.seller_name, kind: offer.offer_kind, totalMinor: offer.total_minor, ratePerNightMinor: offer.rate_per_night_minor, roomType: offer.room_type, mealPlan: offer.meal_plan, currency: offer.currency, inclusions: offer.inclusions, exclusions: offer.exclusions, validityUntil: offer.validity_until, status: offer.status, createdAt: offer.created_at, needsReconfirmation: offer.needs_reconfirmation })) });
+          window,
+        ));
+        return response.json({ offers: pageRows(response, agencyOffers.rows, window).map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, sellerName: offer.seller_name, kind: offer.offer_kind, totalMinor: offer.total_minor, ratePerNightMinor: offer.rate_per_night_minor, roomType: offer.room_type, mealPlan: offer.meal_plan, currency: offer.currency, inclusions: offer.inclusions, exclusions: offer.exclusions, validityUntil: offer.validity_until, status: offer.status, createdAt: offer.created_at, needsReconfirmation: offer.needs_reconfirmation })) });
       }
       if (request.auth.business_type === 'hotelier') {
-        const hotelOffers = await pool.query(
+        const hotelOffers = await pool.query(...windowedQuery(
           `SELECT f.id, f.request_id, r.request_code, r.destination, f.rate_per_night_minor,
                   f.room_type, f.meal_plan, f.currency, f.validity_until, f.status, f.outcome_reason, f.created_at,
                   (f.status IN ('submitted', 'shortlisted') AND f.confirmed_trip_version < r.trip_version) AS needs_reconfirmation
            FROM offers f JOIN marketplace_requests r ON r.id = f.request_id
-           WHERE f.seller_organization_id = $1 ORDER BY f.created_at DESC`,
+           WHERE f.seller_organization_id = $1 ORDER BY f.created_at DESC, f.id DESC`,
           [request.auth.organization_id],
-        );
-        const hotelNegotiations = await loadOpenNegotiations(pool, hotelOffers.rows.map((offer) => offer.id));
-        return response.json({ offers: hotelOffers.rows.map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, kind: 'hotel_room', ratePerNightMinor: offer.rate_per_night_minor, roomType: offer.room_type, mealPlan: offer.meal_plan, currency: offer.currency, validityUntil: offer.validity_until, status: offer.status, outcomeReason: offer.outcome_reason, createdAt: offer.created_at, needsReconfirmation: offer.needs_reconfirmation, openNegotiation: hotelNegotiations.get(offer.id) ?? null })) });
+          window,
+        ));
+        const hotelRows = pageRows(response, hotelOffers.rows, window);
+        const hotelNegotiations = await loadOpenNegotiations(pool, hotelRows.map((offer) => offer.id));
+        return response.json({ offers: hotelRows.map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, kind: 'hotel_room', ratePerNightMinor: offer.rate_per_night_minor, roomType: offer.room_type, mealPlan: offer.meal_plan, currency: offer.currency, validityUntil: offer.validity_until, status: offer.status, outcomeReason: offer.outcome_reason, createdAt: offer.created_at, needsReconfirmation: offer.needs_reconfirmation, openNegotiation: hotelNegotiations.get(offer.id) ?? null })) });
       }
       if (request.auth.business_type !== 'dmc') return fail(response, 403, 'ROLE_FORBIDDEN', 'This offer inbox is for sellers.');
-      const result = await pool.query(
+      const result = await pool.query(...windowedQuery(
         `SELECT f.id, f.request_id, r.request_code, r.destination, f.total_minor, f.currency,
                 f.inclusions, f.exclusions, f.validity_until, f.status, f.outcome_reason, f.created_at,
                 (f.status IN ('submitted', 'shortlisted') AND f.confirmed_trip_version < r.trip_version) AS needs_reconfirmation,
@@ -59,11 +65,13 @@ export function registerAwardRoutes(router, { pool }) {
                    AND comparable.offer_kind = 'land_package'
                      AND comparable.currency = f.currency AND comparable.status IN ('submitted', 'shortlisted', 'accepted')) AS eligible_count
          FROM offers f JOIN marketplace_requests r ON r.id = f.request_id
-         WHERE f.seller_organization_id = $1 AND f.offer_kind = 'land_package' ORDER BY f.created_at DESC`,
+         WHERE f.seller_organization_id = $1 AND f.offer_kind = 'land_package' ORDER BY f.created_at DESC, f.id DESC`,
         [request.auth.organization_id],
-      );
-      const negotiations = await loadOpenNegotiations(pool, result.rows.map((offer) => offer.id));
-      return response.json({ offers: result.rows.map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, totalMinor: offer.total_minor, currency: offer.currency, inclusions: offer.inclusions, exclusions: offer.exclusions, validityUntil: offer.validity_until, status: offer.status, outcomeReason: offer.outcome_reason, createdAt: offer.created_at, rank: Number(offer.seller_rank), eligibleCount: Number(offer.eligible_count), needsReconfirmation: offer.needs_reconfirmation, openNegotiation: negotiations.get(offer.id) ?? null })) });
+        window,
+      ));
+      const rows = pageRows(response, result.rows, window);
+      const negotiations = await loadOpenNegotiations(pool, rows.map((offer) => offer.id));
+      return response.json({ offers: rows.map((offer) => ({ id: offer.id, requestId: offer.request_id, requestCode: offer.request_code, destination: offer.destination, totalMinor: offer.total_minor, currency: offer.currency, inclusions: offer.inclusions, exclusions: offer.exclusions, validityUntil: offer.validity_until, status: offer.status, outcomeReason: offer.outcome_reason, createdAt: offer.created_at, rank: Number(offer.seller_rank), eligibleCount: Number(offer.eligible_count), needsReconfirmation: offer.needs_reconfirmation, openNegotiation: negotiations.get(offer.id) ?? null })) });
     } catch (error) {
       return next(error);
     }

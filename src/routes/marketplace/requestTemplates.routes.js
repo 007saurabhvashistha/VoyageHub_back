@@ -3,29 +3,37 @@ import { requireCapability } from '../../services/permissions.js';
 import { capabilities } from '../../config/referenceData.js';
 import { parseWith } from '../../utils/validation.js';
 import { fail } from './shared.js';
+import { listWindow, pageRows, windowedQuery } from '../../utils/pagination.js';
 import { requestTemplateSchema } from './schemas.js';
 import { uuidPattern } from '../../services/marketplaceRequests.js';
+import { config } from '../../config/index.js';
 
 // Agency request templates.
-export function registerRequestTemplateRoutes(router, { pool }) {
+export function registerRequestTemplateRoutes(router, { pool, writeLimiter }) {
   router.get('/request-templates', async (request, response, next) => {
     if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can access request templates.');
     try {
-      const result = await pool.query(
-        'SELECT id, name, payload, created_at, updated_at FROM agency_request_templates WHERE organization_id = $1 ORDER BY name',
+      const window = listWindow(request.query);
+      const result = await pool.query(...windowedQuery(
+        'SELECT id, name, payload, created_at, updated_at FROM agency_request_templates WHERE organization_id = $1 ORDER BY name, id',
         [request.auth.organization_id],
-      );
-      return response.json({ templates: result.rows.map((row) => ({ id: row.id, name: row.name, payload: row.payload, createdAt: row.created_at, updatedAt: row.updated_at })) });
+        window,
+      ));
+      return response.json({ templates: pageRows(response, result.rows, window).map((row) => ({ id: row.id, name: row.name, payload: row.payload, createdAt: row.created_at, updatedAt: row.updated_at })) });
     } catch (error) {
       return next(error);
     }
   });
 
-  router.post('/request-templates', requireCapability(capabilities.requestWrite), async (request, response, next) => {
+  router.post('/request-templates', requireCapability(capabilities.requestWrite), writeLimiter, async (request, response, next) => {
     if (request.auth.business_type !== 'agency') return fail(response, 403, 'ROLE_FORBIDDEN', 'Only travel agencies can save request templates.');
     const input = parseWith(requestTemplateSchema, request.body);
     if (input.error) return fail(response, 400, 'VALIDATION_ERROR', input.error);
     try {
+      const count = await pool.query('SELECT COUNT(*)::int AS total FROM agency_request_templates WHERE organization_id = $1', [request.auth.organization_id]);
+      if (count.rows[0].total >= config.marketplaceCaps.requestTemplates) {
+        return fail(response, 409, 'REQUEST_TEMPLATE_LIMIT_REACHED', `Your organization can save up to ${config.marketplaceCaps.requestTemplates} request templates. Delete one before saving another.`);
+      }
       const exists = await pool.query(
         'SELECT 1 FROM agency_request_templates WHERE organization_id = $1 AND LOWER(name) = LOWER($2)',
         [request.auth.organization_id, input.data.name],

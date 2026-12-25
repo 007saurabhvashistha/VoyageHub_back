@@ -151,7 +151,9 @@ export async function loadSession(pool, request, response, next) {
     const result = await pool.query(
             `SELECT s.id AS session_id, s.token_hash, s.csrf_token, u.id AS user_id, u.is_platform_admin, u.email_verified_at,
               u.full_name, u.email, u.deletion_requested_at, u.deletion_scheduled_for, o.id AS organization_id, o.name AS organization_name,
-              o.business_type, o.country_code, o.suspended_at, o.closure_scheduled_for, o.verified_at, m.access_role, COALESCE(mfa.enabled, FALSE) AS mfa_enabled
+              o.business_type, o.country_code, o.suspended_at, o.closure_scheduled_for, o.verified_at, m.access_role, COALESCE(mfa.enabled, FALSE) AS mfa_enabled,
+              -- Accepted legal documents ride along so the pending-terms check needs no extra query.
+              ARRAY(SELECT la.document_id FROM legal_acceptances la WHERE la.user_id = u.id) AS accepted_legal_document_ids
        FROM auth_sessions s
        JOIN users u ON u.id = s.user_id
        JOIN organization_memberships m ON m.user_id = s.user_id AND m.organization_id = s.organization_id
@@ -178,6 +180,14 @@ export async function loadSession(pool, request, response, next) {
   }
 }
 
+// Pending legal documents for the signed-in user, from the acceptances loaded with the session
+// (falls back to a query when the session row does not carry them).
+function pendingLegalDocumentsForSession(pool, auth) {
+  return Array.isArray(auth.accepted_legal_document_ids)
+    ? missingAcceptances(pool, auth.accepted_legal_document_ids, auth.access_role)
+    : pendingLegalDocuments(pool, auth.user_id, auth.access_role);
+}
+
 export function requireMfaForPlatformAdmin(request, response, next) {
   if (request.auth.is_platform_admin && !request.auth.mfa_enabled) {
     return apiError(response, 403, 'MFA_REQUIRED', 'Enable multi-factor authentication before using platform-admin tools.');
@@ -196,7 +206,7 @@ export function requireCsrf(request, response, next) {
 export async function requireActiveAccount(pool, request, response, next) {
   if (request.auth.deletion_requested_at) return apiError(response, 403, 'ACCOUNT_DELETION_PENDING', 'This account is scheduled for deletion. Cancel the deletion to continue.');
   try {
-    const pending = await pendingLegalDocuments(pool, request.auth.user_id, request.auth.access_role);
+    const pending = await pendingLegalDocumentsForSession(pool, request.auth);
     if (pending.length) return apiError(response, 403, 'LEGAL_ACCEPTANCE_REQUIRED', `Review and accept: ${pending.map((row) => row.title).join(', ')}.`);
     return next();
   } catch (error) {
@@ -245,6 +255,10 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
   const emailActionLimiter = createRateLimiter(config.rateLimits.emailAction, 'Too many email security requests. Try again later.');
   const emailConfirmationLimiter = createRateLimiter(config.rateLimits.emailAction, 'Too many email security confirmations. Try again later.');
   const mfaLimiter = createRateLimiter(config.rateLimits.mfa, 'Too many MFA attempts. Try again later.', { skipSuccessfulRequests: true });
+  const passwordChangeLimiter = createRateLimiter(config.rateLimits.auth, 'Too many password change attempts. Try again later.', {
+    skipSuccessfulRequests: true,
+    keyGenerator: (request) => request.auth.user_id,
+  });
 
   router.post('/register', authLimiter, async (request, response, next) => {
     const input = validRegistration(request.body ?? {});
@@ -573,6 +587,38 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
     }
   });
 
+  // Signed-in password change: the current password proves possession, every other session is revoked and the
+  // session making the change stays signed in. Same password rules as registration and reset.
+  router.post('/password', (request, response, next) => loadSession(pool, request, response, next), requireCsrf, passwordChangeLimiter, async (request, response, next) => {
+    const currentPassword = typeof request.body?.current_password === 'string' ? request.body.current_password : '';
+    const newPassword = typeof request.body?.new_password === 'string' ? request.body.new_password : '';
+    if (!currentPassword) return apiError(response, 400, 'VALIDATION_ERROR', 'Enter your current password.');
+    if (newPassword.length < 8 || Buffer.byteLength(newPassword, 'utf8') > 72) return apiError(response, 400, 'VALIDATION_ERROR', 'Password must be at least 8 characters and no more than 72 bytes.');
+    if (newPassword === currentPassword) return apiError(response, 400, 'VALIDATION_ERROR', 'Choose a new password that is different from your current one.');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const credentials = await client.query('SELECT password_hash FROM users WHERE id = $1 FOR UPDATE', [request.auth.user_id]);
+      if (!credentials.rowCount || !(await bcrypt.compare(currentPassword, credentials.rows[0].password_hash))) {
+        await client.query('ROLLBACK');
+        return apiError(response, 401, 'INVALID_PASSWORD', 'The current password is incorrect.');
+      }
+      const passwordHash = await bcrypt.hash(newPassword, passwordWorkFactor);
+      await client.query('UPDATE users SET password_hash = $2 WHERE id = $1', [request.auth.user_id, passwordHash]);
+      // Outstanding reset links would otherwise still allow setting a password chosen before this change.
+      await client.query("UPDATE auth_email_tokens SET used_at = NOW(), token_ciphertext = NULL WHERE user_id = $1 AND purpose = 'password_reset' AND used_at IS NULL", [request.auth.user_id]);
+      const revoked = await client.query('DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2', [request.auth.user_id, request.sessionTokenHash]);
+      await recordUserSecurityEvent(client, { userId: request.auth.user_id, action: 'auth.password_changed', details: { otherSessionsRevoked: revoked.rowCount } });
+      await client.query('COMMIT');
+      return response.json({ changed: true, otherSessionsRevoked: revoked.rowCount });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      return next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   router.post('/verify-email/request', emailActionLimiter, async (request, response, next) => {
     const email = typeof request.body?.email === 'string' ? request.body.email.trim().toLowerCase() : '';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return apiError(response, 400, 'VALIDATION_ERROR', 'Enter a valid email address.');
@@ -706,7 +752,7 @@ export function createAuthRouter({ pool, secureCookies, cookieName, emailDeliver
   router.get('/me', (request, response, next) => loadSession(pool, request, response, next), async (request, response, next) => {
     const { user_id, full_name, email, organization_id, organization_name, business_type, country_code, access_role, is_platform_admin, mfa_enabled } = request.auth;
     try {
-      const pending = await pendingLegalDocuments(pool, user_id, access_role);
+      const pending = await pendingLegalDocumentsForSession(pool, request.auth);
       return response.json({
         user: { id: user_id, fullName: full_name, email, isPlatformAdmin: is_platform_admin, mfaEnabled: Boolean(mfa_enabled) },
         organization: { id: organization_id, name: organization_name, businessType: business_type, countryCode: country_code, accessRole: access_role },

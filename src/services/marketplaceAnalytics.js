@@ -3,11 +3,18 @@ const isoDate = (value) => typeof value === 'string'
   && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
   && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 
-export function parseAnalyticsRange(query) {
+// maxDays (optional) bounds the span so one report cannot scan an unbounded history; an open-ended `from`
+// is measured against today.
+export function parseAnalyticsRange(query, { maxDays = null } = {}) {
   const from = query.from ?? null;
   const to = query.to ?? null;
   if ((from && !isoDate(from)) || (to && !isoDate(to)) || (from && to && from > to)) {
     return { error: 'Use valid from/to dates in YYYY-MM-DD format, with from on or before to.' };
+  }
+  if (maxDays && from) {
+    const end = to ?? new Date().toISOString().slice(0, 10);
+    const days = Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
+    if (days > maxDays) return { error: `Choose a date range of at most ${maxDays} days.` };
   }
   return { from, to };
 }
