@@ -15,31 +15,68 @@ export function isCurrencyCode(value) {
   return typeof value === 'string' && supportedCurrencies.has(value);
 }
 
-const positiveInt = (fallback) => z.coerce.number().int().positive().default(fallback);
-const nonNegativeIntList = (fallback) => z.string().default(fallback)
-  .transform((value) => value.split(',').map((item) => Number(item.trim())))
-  .pipe(z.array(z.number().int().nonnegative()).min(1))
-  .refine((values) => new Set(values).size === values.length, 'Reminder day offsets must be unique.');
-const optionalText = (max) => z.string().trim().min(1).max(max).optional();
-const mimeTypeList = z.string().transform((value) => value.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean))
-  .pipe(z.array(z.string().regex(/^[a-z]+\/[a-z0-9.+-]+$/, 'DOCUMENT_ALLOWED_MIME_TYPES must be a comma-separated list of MIME types')).min(1));
-const textList = (pattern, message) => z.string().transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
-  .pipe(z.array(z.string().regex(pattern, message)));
+const emptyToUndefined = (value) => {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed === '' ? undefined : trimmed;
+  }
+  return value;
+};
+
+const positiveInt = (fallback) => z.preprocess(
+  emptyToUndefined,
+  z.coerce.number().int().positive().default(fallback),
+);
+
+const nonNegativeIntList = (fallback) => z.preprocess(
+  emptyToUndefined,
+  z.string().default(fallback)
+    .transform((value) => value.split(',').map((item) => Number(item.trim())))
+    .pipe(z.array(z.number().int().nonnegative()).min(1))
+    .refine((values) => new Set(values).size === values.length, 'Reminder day offsets must be unique.'),
+);
+
+const optionalText = (max) => z.preprocess(
+  emptyToUndefined,
+  z.string().trim().min(1).max(max).optional(),
+);
+
+const optionalUrl = (max) => z.preprocess(
+  emptyToUndefined,
+  z.string().trim().max(max).url().optional(),
+);
+
+const mimeTypeList = z.preprocess(
+  emptyToUndefined,
+  z.string()
+    .transform((value) => value.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean))
+    .pipe(z.array(z.string().regex(/^[a-z]+\/[a-z0-9.+-]+$/, 'DOCUMENT_ALLOWED_MIME_TYPES must be a comma-separated list of MIME types')).min(1)),
+);
+
+const textList = (pattern, message) => z.preprocess(
+  emptyToUndefined,
+  z.string()
+    .transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
+    .pipe(z.array(z.string().regex(pattern, message))),
+);
 
 const envSchema = z.object({
-  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  SESSION_COOKIE_NAME: z.string().regex(/^[A-Za-z0-9_-]+$/).default('lead_exchange_session'),
-  TRUST_PROXY: z.string().default('').transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
-    .pipe(z.array(z.union([z.ipv4(), z.ipv6(), z.cidrv4(), z.cidrv6()]).refine((value) => !value.endsWith('/0')))),
-  CORS_ALLOWED_ORIGINS: z.string().default('').transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
-    .pipe(z.array(z.url().refine((value) => {
-      const url = new URL(value);
-      return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
-    }))).transform((origins) => origins.map((origin) => new URL(origin).origin)),
-  EMAIL_VERIFICATION_REQUIRED: z.stringbool().default(true),
-  DEFAULT_COUNTRY: z.string().toUpperCase().refine(isCountryCode, 'DEFAULT_COUNTRY must be an ISO 3166-1 alpha-2 code').default('IN'),
-  DEFAULT_CURRENCY: z.string().toUpperCase().refine(isCurrencyCode, 'DEFAULT_CURRENCY must be an ISO 4217 code').default('INR'),
-  COMPARISON_RATE_API_URL: z.url().refine((value) => new URL(value).protocol === 'https:', 'COMPARISON_RATE_API_URL must use HTTPS').default('https://api.frankfurter.dev/v2'),
+  PORT: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(65535).default(4000)),
+  SESSION_COOKIE_NAME: z.preprocess(emptyToUndefined, z.string().regex(/^[A-Za-z0-9_-]+$/).default('lead_exchange_session')),
+  TRUST_PROXY: z.preprocess(
+    emptyToUndefined,
+    z.string().default('')
+      .transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
+      .pipe(z.array(z.union([z.ipv4(), z.ipv6(), z.cidrv4(), z.cidrv6()]).refine((value) => !value.endsWith('/0')))),
+  ),
+  EMAIL_VERIFICATION_REQUIRED: z.preprocess(emptyToUndefined, z.stringbool().default(true)),
+  DEFAULT_COUNTRY: z.preprocess(emptyToUndefined, z.string().toUpperCase().refine(isCountryCode, 'DEFAULT_COUNTRY must be an ISO 3166-1 alpha-2 code').default('IN')),
+  DEFAULT_CURRENCY: z.preprocess(emptyToUndefined, z.string().toUpperCase().refine(isCurrencyCode, 'DEFAULT_CURRENCY must be an ISO 4217 code').default('INR')),
+  COMPARISON_RATE_API_URL: z.preprocess(
+    emptyToUndefined,
+    z.url().refine((value) => new URL(value).protocol === 'https:', 'COMPARISON_RATE_API_URL must use HTTPS').default('https://api.frankfurter.dev/v2'),
+  ),
   COMPARISON_RATE_TIMEOUT_MS: positiveInt(5000),
   COMPARISON_RATE_CACHE_SECONDS: positiveInt(3600),
   MAX_INVITED_SUPPLIERS: positiveInt(20),
@@ -63,11 +100,11 @@ const envSchema = z.object({
   REMINDER_OFFER_EXPIRY_HOURS: positiveInt(48),
   REMINDER_JOB_INTERVAL_SECONDS: positiveInt(300),
   DEADLINE_JOB_INTERVAL_SECONDS: positiveInt(60),
-  AUTH_RATE_LIMIT_WINDOW_MINUTES: z.coerce.number().int().min(1).default(1),
-  AUTH_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(5).default(5),
-  EMAIL_ACTION_RATE_LIMIT_WINDOW_MINUTES: z.coerce.number().int().min(60).default(60),
-  EMAIL_ACTION_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(3).default(3),
-  MFA_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(5).default(5),
+  AUTH_RATE_LIMIT_WINDOW_MINUTES: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).default(1)),
+  AUTH_RATE_LIMIT_MAX: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(5).default(5)),
+  EMAIL_ACTION_RATE_LIMIT_WINDOW_MINUTES: z.preprocess(emptyToUndefined, z.coerce.number().int().min(60).default(60)),
+  EMAIL_ACTION_RATE_LIMIT_MAX: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(3).default(3)),
+  MFA_RATE_LIMIT_MAX: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(5).default(5)),
   INVITATION_RATE_LIMIT_PER_HOUR: positiveInt(30),
   REPORT_RATE_LIMIT_PER_HOUR: positiveInt(20),
   MARKETPLACE_READ_RATE_LIMIT_PER_MINUTE: positiveInt(120),
@@ -81,54 +118,57 @@ const envSchema = z.object({
   UNVERIFIED_ACCOUNT_RETENTION_DAYS: positiveInt(30),
   RETENTION_JOB_INTERVAL_SECONDS: positiveInt(3600),
   ACCOUNT_EXPORT_RATE_LIMIT_PER_HOUR: positiveInt(5),
-  GEONAMES_DUMP_URL: z.url().default('https://download.geonames.org/export/dump'),
-  GEONAMES_CITIES_DATASET: z.enum(['cities500', 'cities1000', 'cities5000', 'cities15000']).default('cities15000'),
+  GEONAMES_DUMP_URL: z.preprocess(emptyToUndefined, z.url().default('https://download.geonames.org/export/dump')),
+  GEONAMES_CITIES_DATASET: z.preprocess(emptyToUndefined, z.enum(['cities500', 'cities1000', 'cities5000', 'cities15000']).default('cities15000')),
   // Defaults for admin-editable platform settings; the database value wins once an admin sets it.
   DESTINATION_COUNTRIES: textList(/^[A-Z]{2}$/, 'DESTINATION_COUNTRIES must be comma-separated ISO country codes').default([]),
   GEONAMES_PLACE_FEATURE_CODES: textList(/^[A-Z0-9]{1,10}$/, 'GEONAMES_PLACE_FEATURE_CODES must be comma-separated GeoNames feature codes')
     .default(['PRK', 'RES', 'RESN', 'RESW', 'LK', 'ISL', 'PASS', 'BCH', 'WTRF', 'ANS', 'MNMT', 'FT', 'CSTL', 'PAL', 'CAVE', 'VAL', 'HSTS']),
   GEONAMES_ALIAS_LANGUAGES: textList(/^[a-z]{0,8}$/, 'GEONAMES_ALIAS_LANGUAGES must be comma-separated language codes').default(['en', 'abbr']),
   GEONAMES_EXCLUDED_FEATURE_CODES: textList(/^[A-Z0-9]{1,10}$/, 'GEONAMES_EXCLUDED_FEATURE_CODES must be comma-separated GeoNames feature codes').default(['PPLX', 'PPLH', 'PPLQ', 'PPLW', 'PPLCH']),
-  GEONAMES_MIN_PLACE_POPULATION: z.coerce.number().int().min(0).default(5000),
+  GEONAMES_MIN_PLACE_POPULATION: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).default(5000)),
   GEONAMES_MAX_ALIASES: positiveInt(15),
   HOTEL_LEAD_ALLOWED_DESTINATION_KINDS: textList(/^(region|district|city)$/, 'HOTEL_LEAD_ALLOWED_DESTINATION_KINDS may contain region, district and city').default(['region', 'district', 'city']),
   MAX_REQUEST_DESTINATIONS: positiveInt(10),
   MAX_OFFERS_PER_HOTEL_ORG_PER_REQUEST: positiveInt(3),
   MAX_INSTANT_ALERTS_PER_REQUEST: positiveInt(200),
-  DIGEST_SEND_HOUR_UTC: z.coerce.number().int().min(0).max(23).default(3),
+  DIGEST_SEND_HOUR_UTC: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).max(23).default(3)),
   MAX_HOTEL_PROPERTIES_PER_ORGANIZATION: positiveInt(100),
   ALERT_DIGEST_JOB_INTERVAL_SECONDS: positiveInt(600),
   FEATURED_IMPORT_MAX_ROWS: positiveInt(2000),
   LEGAL_ENTITY_NAME: optionalText(200),
   GRIEVANCE_OFFICER_NAME: optionalText(120),
-  GRIEVANCE_OFFICER_EMAIL: z.email().optional(),
+  GRIEVANCE_OFFICER_EMAIL: z.preprocess(emptyToUndefined, z.string().trim().email().optional()),
   GRIEVANCE_OFFICER_PHONE: optionalText(40),
   GRIEVANCE_OFFICER_ADDRESS: optionalText(500),
   // 'local' stores files on this machine's disk and is refused when NODE_ENV=production.
-  STORAGE_PROVIDER: z.enum(['s3', 'azure', 'local']).optional(),
-  LOCAL_STORAGE_DIRECTORY: z.string().trim().min(1).default('.data/storage'),
-  LOCAL_STORAGE_PUBLIC_URL: z.url().default('http://localhost:4000'),
-  STORAGE_KEY_PREFIX: z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'STORAGE_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('verification-documents'),
+  STORAGE_PROVIDER: z.preprocess(emptyToUndefined, z.enum(['s3', 'azure', 'local']).optional()),
+  LOCAL_STORAGE_DIRECTORY: z.preprocess(emptyToUndefined, z.string().trim().min(1).default('.data/storage')),
+  LOCAL_STORAGE_PUBLIC_URL: z.preprocess(emptyToUndefined, z.url().default('http://localhost:4000')),
+  STORAGE_KEY_PREFIX: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'STORAGE_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('verification-documents'),
+  ),
   S3_BUCKET: optionalText(255),
   S3_REGION: optionalText(64),
-  S3_ENDPOINT: z.url().optional(),
-  S3_FORCE_PATH_STYLE: z.stringbool().default(false),
+  S3_ENDPOINT: optionalUrl(2048),
+  S3_FORCE_PATH_STYLE: z.preprocess(emptyToUndefined, z.stringbool().default(false)),
   S3_ACCESS_KEY_ID: optionalText(256),
   S3_SECRET_ACCESS_KEY: optionalText(256),
-  S3_SERVER_SIDE_ENCRYPTION: z.enum(['AES256', 'aws:kms']).optional(),
+  S3_SERVER_SIDE_ENCRYPTION: z.preprocess(emptyToUndefined, z.enum(['AES256', 'aws:kms']).optional()),
   S3_KMS_KEY_ID: optionalText(2048),
   AZURE_STORAGE_CONTAINER: optionalText(63),
   AZURE_STORAGE_CONNECTION_STRING: optionalText(4096),
   AZURE_STORAGE_ACCOUNT_NAME: optionalText(64),
   AZURE_STORAGE_ACCOUNT_KEY: optionalText(256),
-  AZURE_STORAGE_ENDPOINT: z.url().optional(),
+  AZURE_STORAGE_ENDPOINT: optionalUrl(2048),
   // 'development' only blocks the EICAR test signature and is refused when NODE_ENV=production.
-  MALWARE_SCANNER: z.enum(['clamav', 'development']).optional(),
+  MALWARE_SCANNER: z.preprocess(emptyToUndefined, z.enum(['clamav', 'development']).optional()),
   // Comma-separated browser origins allowed to call the API directly (a separately deployed frontend).
   CORS_ALLOWED_ORIGINS: textList(/^https?:\/\/[^\s/]+$/, 'CORS_ALLOWED_ORIGINS must be comma-separated origins such as https://app.example.com').default([]),
   // Number of reverse proxies in front of the API (for client IPs in rate limits); 0 when exposed directly.
-  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
-  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
+  TRUST_PROXY_HOPS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).max(10).default(0)),
+  LOG_LEVEL: z.preprocess(emptyToUndefined, z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info')),
   CLAMAV_HOST: optionalText(255),
   CLAMAV_PORT: positiveInt(3310),
   CLAMAV_SOCKET: optionalText(255),
@@ -149,10 +189,16 @@ const envSchema = z.object({
   GUEST_DATA_RETENTION_DAYS: positiveInt(90),
   GUEST_DETAILS_VIEW_RATE_LIMIT_PER_HOUR: positiveInt(120),
   BOOKING_VOUCHER_MAX_PER_BOOKING: positiveInt(5),
-  BOOKING_VOUCHER_KEY_PREFIX: z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'BOOKING_VOUCHER_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('booking-vouchers'),
+  BOOKING_VOUCHER_KEY_PREFIX: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'BOOKING_VOUCHER_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('booking-vouchers'),
+  ),
   MAX_OFFER_ATTACHMENTS: positiveInt(5),
   MAX_MESSAGE_ATTACHMENTS_PER_CONVERSATION: positiveInt(20),
-  ATTACHMENT_KEY_PREFIX: z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'ATTACHMENT_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('marketplace-attachments'),
+  ATTACHMENT_KEY_PREFIX: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'ATTACHMENT_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('marketplace-attachments'),
+  ),
   WEBHOOK_MAX_ENDPOINTS_PER_ORGANIZATION: positiveInt(5),
   WEBHOOK_TIMEOUT_MS: positiveInt(10000),
   WEBHOOK_MAX_ATTEMPTS: positiveInt(10),
@@ -177,9 +223,12 @@ const envSchema = z.object({
   MAX_DRAFT_REQUESTS_PER_ORGANIZATION: positiveInt(100),
   ADMIN_AUDIT_MAX_PAGE_SIZE: positiveInt(100),
   ADMIN_AUDIT_MAX_OFFSET: positiveInt(100000),
-  WEBHOOK_ALLOW_INSECURE_URLS: z.stringbool().default(false),
-  BACKUP_DIRECTORY: z.string().trim().min(1).default('.backups'),
-  BACKUP_KEY_PREFIX: z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'BACKUP_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('database-backups'),
+  WEBHOOK_ALLOW_INSECURE_URLS: z.preprocess(emptyToUndefined, z.stringbool().default(false)),
+  BACKUP_DIRECTORY: z.preprocess(emptyToUndefined, z.string().trim().min(1).default('.backups')),
+  BACKUP_KEY_PREFIX: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().regex(/^[a-z0-9][a-z0-9/_-]{0,99}$/, 'BACKUP_KEY_PREFIX may use lowercase letters, digits, /, _ and -').default('database-backups'),
+  ),
   BACKUP_MAX_AGE_HOURS: positiveInt(26),
   RESTORE_DRILL_MAX_AGE_DAYS: positiveInt(35),
   PG_BIN_DIRECTORY: optionalText(500),
@@ -222,20 +271,21 @@ function storageConfig(parsed) {
 }
 
 export function loadConfig(env = process.env) {
-  const result = envSchema.safeParse(env);
+  const effectiveEnv = env === process.env ? process.env : { ...process.env, ...env };
+  const result = envSchema.safeParse(effectiveEnv);
   if (!result.success) {
     const fields = [...new Set(result.error.issues.map((issue) => issue.path.join('.') || 'storage/scanner settings'))];
     throw Object.assign(new Error(`Invalid environment settings: ${fields.join(', ')}.`), { code: 'INVALID_DEPLOYMENT_CONFIG' });
   }
   const parsed = result.data;
-  if (parsed.WEBHOOK_ALLOW_INSECURE_URLS && env.NODE_ENV === 'production') {
+  if (parsed.WEBHOOK_ALLOW_INSECURE_URLS && effectiveEnv.NODE_ENV === 'production') {
     throw Object.assign(new Error('WEBHOOK_ALLOW_INSECURE_URLS must not be enabled in production.'), { code: 'INVALID_DEPLOYMENT_CONFIG' });
   }
-  if (env.NODE_ENV === 'production') {
+  if (effectiveEnv.NODE_ENV === 'production') {
     if (parsed.STORAGE_PROVIDER === 'local') throw new Error('STORAGE_PROVIDER=local is for development only; use s3 or azure in production.');
     if (parsed.MALWARE_SCANNER === 'development') throw new Error('MALWARE_SCANNER=development is for development only; use clamav in production.');
-    if (env.EMAIL_PROVIDER === 'console') throw new Error('EMAIL_PROVIDER=console is for development only; use resend or smtp in production.');
-    if (env.WHATSAPP_PROVIDER?.trim().toLowerCase() === 'console') throw new Error('WHATSAPP_PROVIDER=console is for development only; use meta (recommended) or wasender in production.');
+    if (effectiveEnv.EMAIL_PROVIDER === 'console') throw new Error('EMAIL_PROVIDER=console is for development only; use resend or smtp in production.');
+    if (effectiveEnv.WHATSAPP_PROVIDER?.trim().toLowerCase() === 'console') throw new Error('WHATSAPP_PROVIDER=console is for development only; use meta (recommended) or wasender in production.');
   }
   return {
     port: parsed.PORT,
